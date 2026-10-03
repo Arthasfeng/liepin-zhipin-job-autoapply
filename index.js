@@ -19,7 +19,9 @@ function safeRecord(evt) {
 // 现在: log() 同时落盘 + 保留最近 60 行环形缓冲, 崩溃/卡死时倾倒缓冲。
 var LOG_DIR = require('path').join(__dirname, 'logs');
 try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch (e) {}
-var LOG_FILE = require('path').join(LOG_DIR, 'run-' + new Date().toISOString().slice(0, 10) + '.log');
+// 日期一律用本地时区: toISOString() 是 UTC, 凌晨会错位到前一天（2026-10-03 修正）
+function ymdLocal(d) { var p = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
+var LOG_FILE = require('path').join(LOG_DIR, 'run-' + ymdLocal(new Date()) + '.log');
 var _ring = [];
 function _write(m) {
   var line = '[' + new Date().toISOString() + '] ' + m;
@@ -145,7 +147,7 @@ function loadDailyStats() {
 function saveDailyStats(acct, scanned, success, fail, skip, skipBreakdown) {
   try {
     var all = loadDailyStats();
-    var today = new Date().toISOString().slice(0, 10);
+    var today = ymdLocal(new Date());
     if (!all[today]) all[today] = {};
     var d = all[today];
     if (!d[acct.id]) d[acct.id] = { name: acct.name, platform: acct.platform, scanned: 0, success: 0, fail: 0, skip: 0, skip_title: 0, skip_chatted: 0, skip_processed: 0 };

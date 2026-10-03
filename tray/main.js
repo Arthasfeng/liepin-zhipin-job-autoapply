@@ -13,7 +13,9 @@ const STATUS_FILE = '/tmp/auto-apply-status.json';
 // 背景: 子进程输出被吞进内存管道, 卡死/崩溃后无任何现场可查;
 // 退出告警又用 code!==null 提前 return, 把"被信号杀死"这条最常见的路径彻底静默 → 静默了 11 天。
 var APP_LOG_DIR = path.join(__dirname, '..', 'logs');
-function appLogFile() { return path.join(APP_LOG_DIR, 'run-' + new Date().toISOString().slice(0, 10) + '.log'); }
+// 本地日期（toISOString 是 UTC, 凌晨会错位, 2026-10-03 修正）
+function ymdLocal(d) { var p = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
+function appLogFile() { return path.join(APP_LOG_DIR, 'run-' + ymdLocal(new Date()) + '.log'); }
 function appLog(line) {
   try { fs.mkdirSync(APP_LOG_DIR, { recursive: true }); fs.appendFileSync(appLogFile(), '[' + new Date().toISOString() + '] ' + line + '\n'); } catch (e) {}
 }
@@ -560,6 +562,7 @@ function showStats() {
 
 /* ====== 启动 ====== */
 app.whenReady().then(function() {
+  appLog('==== 托盘启动 pid=' + process.pid + ' (加固版 2026-10-03) ====');
   // 杀死其他托盘进程（确保本实例是唯一的）
   try {
     var myPid = process.pid;
