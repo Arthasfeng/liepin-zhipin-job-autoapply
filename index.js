@@ -10,9 +10,72 @@ const fs = require('fs');
 // 看板采集安全包装: 采集失败绝不阻断投递主流程 (旁路设计)
 function safeRecord(evt) {
   try { jobBoard.record(evt); } catch (e) { /* 静默忽略采集错误 */ }
+  // 只有"真投递成功"才算进度（跳过/扫描不算, 否则会掩盖卡死）2026-10-03
+  try { if (evt && evt.event_type === 'applied') bumpProgress('投递成功 ' + (evt.account || '')); } catch (e) {}
 }
 
-function log(m) { console.log('['+new Date().toLocaleTimeString()+'] '+m); }
+// ===== 日志与卡死取证（2026-10-03 事故加固）=====
+// 背景: 子进程 stdout 被托盘吞进内存管道, 卡死后没有任何现场可查（10/2 那次彻底无法回溯）。
+// 现在: log() 同时落盘 + 保留最近 60 行环形缓冲, 崩溃/卡死时倾倒缓冲。
+var LOG_DIR = require('path').join(__dirname, 'logs');
+try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch (e) {}
+var LOG_FILE = require('path').join(LOG_DIR, 'run-' + new Date().toISOString().slice(0, 10) + '.log');
+var _ring = [];
+function _write(m) {
+  var line = '[' + new Date().toISOString() + '] ' + m;
+  try { fs.appendFileSync(LOG_FILE, line + '\n'); } catch (e) {}
+  if (_ring.length >= 60) _ring.shift();
+  _ring.push(line);
+}
+function log(m) { console.log('[' + new Date().toLocaleTimeString() + '] ' + m); _write(m); }
+function trace(m) { _write(m); }
+function dumpRing(reason) {
+  _write('===== ' + reason + ' — 最近动作回放 =====');
+  for (var _i = 0; _i < _ring.length; _i++) _write('  | ' + _ring[_i]);
+}
+
+// 进度心跳（供卡死自检 + 外部看门狗使用）: 只有"真进度"才刷新, 跳过卡片不算
+var HEARTBEAT_FILE = '/tmp/auto-apply-heartbeat.json';
+var _lastProgressAt = Date.now();
+var _lastProgressWhat = '启动';
+function bumpProgress(what) {
+  _lastProgressAt = Date.now();
+  _lastProgressWhat = what || '';
+  try {
+    fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({
+      updated: _lastProgressAt, pid: process.pid, what: _lastProgressWhat,
+    }));
+  } catch (e) {}
+}
+
+// 启动前扫清残留: 上一轮被强杀后留下的 Chrome 孤儿进程 + profile 陈旧锁,
+// 会让本轮继续异常(端口被占/profile 被锁/接到僵尸页)。2026-10-03 加固。
+function sweepStaleChrome(profileDir, port) {
+  var execSync = require('child_process').execSync;
+  var path = require('path');
+  var killed = [];
+  function killPid(p) {
+    if (!p || p === process.pid || p === process.ppid) return;
+    try { process.kill(p, 'SIGKILL'); killed.push(p); } catch (e) {}
+  }
+  try {
+    var pids = execSync('lsof -ti :' + port + ' 2>/dev/null', { timeout: 3000 }).toString().trim();
+    if (pids) pids.split('\n').forEach(function (x) { killPid(parseInt(x, 10)); });
+  } catch (e) {}
+  try {
+    var base = path.basename(String(profileDir || ''));
+    if (base) {
+      var out = execSync("ps -eo pid=,command= | grep -- '--user-data-dir=' | grep -- '" + base + "' | grep -v grep 2>/dev/null || true", { timeout: 3000 }).toString().trim();
+      if (out) out.split('\n').forEach(function (line) { killPid(parseInt(String(line).trim().split(/\s+/)[0], 10)); });
+    }
+  } catch (e) {}
+  try {
+    ['SingletonLock', 'SingletonSocket', 'SingletonCookie'].forEach(function (f) {
+      try { fs.unlinkSync(path.join(profileDir, f)); } catch (e) {}
+    });
+  } catch (e) {}
+  return killed;
+}
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 // 状态报告 — 每个 Runner 定期写入
@@ -278,6 +341,7 @@ class Runner {
     const deadline = Date.now() + 480000;
     let notified = false;
     while (Date.now() < deadline) {
+      bumpProgress('等待登录/加载 ' + a.name);   // 等待期属正常活动, 不计入卡死(2026-10-03)
       await this.engine.evaluate(
         'document.querySelectorAll(\'[class*="popup"],[class*="modal"],[class*="mask"]\')'+
         '.forEach(function(e){if(!e.offsetWidth)return;'+
@@ -361,6 +425,14 @@ class Runner {
     } else {
       // 猎聘：遍历所有关键词（如有断点，跳过已完成的）
       var resumeFound = !this._resumeKw;
+      // 猎聘不往看板报事件 → 用 stats.success 增长作为"进度"信号（2026-10-03 加固）
+      var _lastSucc = (this.flow.stats && this.flow.stats.success) || 0;
+      var _lpTimer = setInterval(function() {
+        var s = (this.flow.stats && this.flow.stats.success) || 0;
+        if (s > _lastSucc) { _lastSucc = s; bumpProgress('猎聘投递成功 ' + a.name); }
+      }.bind(this), 20000);
+      _lpTimer.unref();
+      try {
       for (const k of a.keywords.search) {
         if (!this.running) break;
         if (!resumeFound) {
@@ -376,6 +448,7 @@ class Runner {
         }
         await this._runPages(a.greeting);
       }
+      } finally { clearInterval(_lpTimer); }
     }
     clearRunState(this.acct.id); // 全部完成，清除断点
     // 保存最终统计（兼容 Boss 和 猎聘）
@@ -482,7 +555,9 @@ class Runner {
 
         hasWork = true;
         process.stdout.write('['+(i+1)+'/'+totalCards+'] ');
+        trace('card #'+(i+1)+'/'+totalCards+' 开始 (状态='+statuses[i]+')');
         var r = await this.flow.applyOne(i, greeting);
+        trace('card #'+(i+1)+' 结果='+((r&&r.status)||'?')+' 原因='+((r&&r.reason)||'')+' 职位='+(((r&&r.info)&&r.info.title)||''));
 
         // 看板采集: 上报每张卡片的处理结果 (2026-09-22 新增 status/reason, 让"跳过原因"可见)
         if (r) {
@@ -600,6 +675,7 @@ class Runner {
 
   /** 健康时钟重置 */
   _resetClocks() {
+    bumpProgress('投递成功 ' + this.acct.name);
     this._lastProgress = Date.now();
     this._lastModeSwitch = Date.now();
     this._resultClock = 0;
@@ -610,6 +686,7 @@ class Runner {
 
   /** 切换 Boss 搜索模式 */
   async _switchBossMode(mode) {
+    bumpProgress('切换模式 ' + ((mode && mode.type) || '') + ' ' + ((mode && mode.value) || ''));
     if (mode.type === 'keyword') {
       var url = this._searchUrl(mode.value);
       await this.engine.evaluate('location.href="'+url+'"');
@@ -774,6 +851,9 @@ class Runner {
 }
 
 async function main() {
+  log('=== 本轮启动 pid=' + process.pid + ' argv=' + JSON.stringify(process.argv.slice(2)) + ' ===');
+  log('=== node=' + process.version + ' cwd=' + process.cwd() + ' ===');
+  log('=== 日志文件: ' + LOG_FILE + ' ===');
   jobBoard.init('job-auto-apply');
   // 2026-09-22: 企业微信通知初始化 (webhook 留空则静默关闭, 不影响主流程)
   // 凭据优先级: 环境变量 WECOM_WEBHOOK > config/notify.local.json (不提交) > defaults.js
@@ -823,15 +903,12 @@ async function main() {
         return;
       }
       var port = 9222 + i;
-      var eng = new ChromeEngine({remoteDebugPort: port, chromePath: CHROME_CONFIG.path});
+      var eng = new ChromeEngine({remoteDebugPort: port, chromePath: CHROME_CONFIG.path, logger: trace});
       _allEngines.push(eng);
-      // 启动前杀掉占用该端口的旧 Chrome
+      // 启动前扫清残留: 端口占用 + profile 陈旧锁（2026-10-03 加固）
       try {
-        var oldPid = require('child_process').execSync('lsof -ti :' + port + ' 2>/dev/null', { timeout: 3000 }).toString().trim();
-        if (oldPid) {
-          log('['+a.name+'] 清理旧 Chrome (port:' + port + ', pid:' + oldPid + ')');
-          oldPid.split('\n').forEach(function(pid) { var p = parseInt(pid, 10); if (p && p !== process.pid && p !== process.ppid) { try { process.kill(p, 'SIGKILL'); } catch(e) {} } });
-        }
+        var swept = sweepStaleChrome(a.profileDir || CHROME_CONFIG.userDataDir, port);
+        if (swept.length) log('['+a.name+'] 清理残留 Chrome (port:' + port + '): ' + swept.join(','));
       } catch(e) {}
       try {
         await eng.start(a.profileDir || CHROME_CONFIG.userDataDir);
@@ -851,7 +928,33 @@ async function main() {
     })();
   });
 
+  // ===== 卡死自检 + 心跳（2026-10-03 加固）=====
+  // 旧的 120 分钟看门狗只按墙钟杀进程, 粒度粗且不落现场;
+  // 这里按"真进度"判定: 4 分钟无成功投递/模式切换 → 判定卡死, 杀浏览器并中止本轮。
+  bumpProgress('本轮启动');
+  var _hbTimer = setInterval(function() {
+    try {
+      fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({
+        updated: _lastProgressAt, pid: process.pid, what: _lastProgressWhat, written: Date.now(),
+      }));
+    } catch (e) {}
+  }, 60000);
+  _hbTimer.unref();
+  var _stallTimer = setInterval(function() {
+    var idle = Date.now() - _lastProgressAt;
+    if (idle < 4 * 60 * 1000) return;
+    dumpRing('STALL 检测: ' + Math.round(idle / 1000) + ' 秒无进度');
+    log('STALL: ' + Math.round(idle / 1000) + ' 秒无任何进度 → 强制中止本轮 (杀掉浏览器, 等下周期重跑)');
+    try {
+      notifier.notify('🛑 自动投递卡死中止 — ' + Math.round(idle / 1000) + ' 秒无进度\n已强制结束本轮, 下个周期自动重跑\n时间: ' + new Date().toLocaleString('zh-CN'));
+    } catch (e) {}
+    try { _allEngines.forEach(function(e) { if (e) e.kill(); }); } catch (e) {}
+    setTimeout(function() { process.exit(2); }, 3000);
+  }, 30000);
+  _stallTimer.unref();
+
   await Promise.all(runners);
+  clearInterval(_stallTimer);
 
   log('全部完成');
   // 2026-09-10 加固: 无账号启动(全部被锁跳过)时立即退出, 不给僵死留机会
@@ -879,6 +982,17 @@ async function main() {
   // 不空, 进程僵死, launchd 永远认为 job 运行中 → 阻塞后续所有调度(数据断流)
   process.exit(0);
 }
+
+// 全局未捕获异常取证（2026-10-03）: 崩溃前把最近动作落盘 + 告警, 不留黑洞
+process.on('uncaughtException', function(e) {
+  try { dumpRing('未捕获异常'); } catch (x) {}
+  try { log('FATAL 未捕获异常: ' + ((e && e.stack) || e)); } catch (x) {}
+  try { notifier.notify('💀 自动投递崩溃 — ' + String((e && e.message) || e).slice(0, 200) + '\n时间: ' + new Date().toLocaleString('zh-CN')); } catch (x) {}
+  process.exit(1);
+});
+process.on('unhandledRejection', function(e) {
+  try { trace('未处理的 Promise 拒绝: ' + ((e && e.stack) || e)); } catch (x) {}
+});
 
 // 全局信号处理：确保 Chrome 被清理
 var _allEngines = [];

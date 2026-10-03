@@ -9,7 +9,40 @@ const fs = require('fs');
 const { loadAccounts, saveAccounts, ACCOUNT_FILE, SCHEDULE } = require('../config/accounts');
 
 const STATUS_FILE = '/tmp/auto-apply-status.json';
-const SCHEDULE_FILE = require('path').join(require('os').homedir(), '.yuanquan', 'schedule-data.json');
+// ===== 日志落盘 + 企业微信直推（2026-10-03 事故加固）=====
+// 背景: 子进程输出被吞进内存管道, 卡死/崩溃后无任何现场可查;
+// 退出告警又用 code!==null 提前 return, 把"被信号杀死"这条最常见的路径彻底静默 → 静默了 11 天。
+var APP_LOG_DIR = path.join(__dirname, '..', 'logs');
+function appLogFile() { return path.join(APP_LOG_DIR, 'run-' + new Date().toISOString().slice(0, 10) + '.log'); }
+function appLog(line) {
+  try { fs.mkdirSync(APP_LOG_DIR, { recursive: true }); fs.appendFileSync(appLogFile(), '[' + new Date().toISOString() + '] ' + line + '\n'); } catch (e) {}
+}
+function openRunLogFd() {
+  try { fs.mkdirSync(APP_LOG_DIR, { recursive: true }); return fs.openSync(appLogFile(), 'a'); } catch (e) { return 'ignore'; }
+}
+var WECOM_WEBHOOK_URL = (function() {
+  try {
+    var f = path.join(__dirname, '..', 'config', 'notify.local.json');
+    if (fs.existsSync(f)) return String((JSON.parse(fs.readFileSync(f, 'utf8')) || {}).wecomWebhook || '');
+  } catch (e) {}
+  return String(process.env.WECOM_WEBHOOK || '');
+})();
+var _wecomLastAt = 0;
+function notifyWecom(text) {
+  try {
+    if (!/^https?:\/\//i.test(WECOM_WEBHOOK_URL)) return;
+    var now = Date.now();
+    if (now - _wecomLastAt < 10 * 60 * 1000) return;   // 10 分钟冷却, 防轰炸
+    _wecomLastAt = now;
+    var body = JSON.stringify({ msgtype: 'text', text: { content: text } });
+    var u = new URL(WECOM_WEBHOOK_URL);
+    require('https').request({
+      hostname: u.hostname, path: u.pathname + u.search, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+    }, function(res) { res.resume(); }).on('error', function() {}).end(body);
+    appLog('已推送企业微信告警: ' + String(text).split('\n')[0]);
+  } catch (e) {}
+}
 let tray = null;
 let childProcess = null;
 let isRunning = false;
@@ -28,50 +61,6 @@ ipcMain.on('keywords-saved', function(ev, data) {
     saveAccounts(all);
     new Notification({ title: '关键词已更新', body: acct.name }).show();
     updateTrayMenu();
-  }
-});
-
-ipcMain.on('login-config-saved', function(ev, payload) {
-  try {
-    var all = loadAccounts();
-    var created = [];
-    // 为每个新账号生成 id 并保存
-    (payload.accounts || []).forEach(function(acc, i) {
-      var id = acc.platform + '-' + Date.now() + '-' + i;
-      var newAcct = {
-        id: id,
-        name: acc.name,
-        platform: acc.platform,
-        profileDir: '/tmp/auto-apply/' + id,
-        keywords: {
-          search: payload.search || [],
-          jobTitle: payload.jobTitle || [],
-        },
-        greeting: payload.greeting || '您好，看到贵公司在找相关岗位候选人，方便沟通下吗？',
-        enabled: true,
-      };
-      all.push(newAcct);
-      created.push(newAcct.name);
-    });
-    saveAccounts(all);
-    updateTrayMenu();
-
-    // 通知
-    var msg = created.length > 0
-      ? '已创建账号: ' + created.join('、')
-      : '配置已更新';
-    new Notification({ title: '投递配置已保存', body: msg }).show();
-
-    // 根据投递方式决定动作
-    if (payload.mode === 'manual') {
-      // 手动投递：立即启动
-      startAll(false);
-    } else if (payload.mode === 'schedule') {
-      // 定时投递：排好定时
-      scheduleNextRun();
-    }
-  } catch(e) {
-    new Notification({ title: '配置失败', body: e.message }).show();
   }
 });
 
@@ -94,7 +83,7 @@ var scheduleTimer = null;
 
 function loadSchedule() {
   try {
-    var saved = JSON.parse(fs.readFileSync(SCHEDULE_FILE, 'utf8'));
+    var saved = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'schedule-data.json'), 'utf8'));
     return saved;
   } catch(e) {
     return { days: [0,1,2,3,4,5,6], ranges: [{start:'09:00',end:'12:00'},{start:'14:00',end:'18:00'}] };
@@ -163,16 +152,6 @@ function clearSchedule() {
 }
 
 /* ====== 窗口 ====== */
-function openLoginWindow() {
-  var win = new BrowserWindow({
-    width: 600, height: 860, resizable: false,
-    title: '源圈求职自动刷',
-    webPreferences: { nodeIntegration: true, contextIsolation: false },
-  });
-  win.loadFile(path.join(__dirname, 'dialogs', 'login.html'));
-  win.setMenuBarVisibility(false);
-}
-
 function openKeywordsWindow(accountId) {
   var all = loadAccounts();
   var acct = all.find(function(a) { return a.id === accountId; });
@@ -216,10 +195,6 @@ function updateTrayMenu() {
   var template = [
     { label: statusLabel, enabled: false },
     { type: 'separator' },
-    {
-      label: '⚙ 投递配置',
-      click: openLoginWindow,
-    },
     {
       label: isRunning ? '⏹ 停止所有' : '▶ 立即运行',
       click: isRunning ? stopAll : function() { startAll(false); },
@@ -367,39 +342,48 @@ function deleteAccount(accountId) {
 }
 
 /* ====== 运行控制 ====== */
-function appRootDir() {
-  // 打包后(asar): Resources/app.asar.unpacked 是真实目录；开发模式: 项目根目录
-  if (process.resourcesPath) {
-    var unpacked = path.join(process.resourcesPath, 'app.asar.unpacked');
-    if (fs.existsSync(unpacked)) return unpacked;
-  }
-  return path.join(__dirname, '..');
-}
-
-function spawnNode(args) {
-  // 打包后用 Electron 内置 Node 运行核心逻辑，用户无需安装 Node.js
-  var env = Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' });
-  var root = appRootDir();
-  return spawn(process.execPath, args, {
-    cwd: root,
-    env: env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-}
-
 function startAll(scheduleMode) {
   var stack = new Error().stack.split('\n').slice(2,5).join(' → ');
   console.log('[Tray] >>> startAll from:', stack);
   // 写入文件供排查
   try { fs.appendFileSync('/tmp/auto-apply-start.log', new Date().toISOString() + ' startAll scheduleMode=' + scheduleMode + ' stack=' + stack + '\n'); } catch(e) {}
   if (isRunning) { console.log('[Tray] isRunning=true, ignored'); return; }
-  childProcess = spawnNode(['index.js']);
-  childProcess.stdout.on('data', function(d) { try { console.log(d.toString()); } catch(e) {} });
-  childProcess.stderr.on('data', function(d) { try { console.error(d.toString()); } catch(e) {} });
-  childProcess.on('exit', function(code) {
+  // node 绝对路径：从 Launchpad/GUI 启动时 PATH 精简，找不到 node
+  var NODE_BIN = process.env.AUTO_APPLY_NODE || '/usr/local/bin/node';
+  // 2026-10-03 加固: 子进程输出必须落盘(原来是 pipe→内存), 否则卡死/崩溃后没有任何现场
+  var childLogFd = openRunLogFd();
+  appLog('==== 托盘启动子进程 scheduleMode=' + scheduleMode + ' node=' + NODE_BIN + ' pid=' + process.pid + ' ====');
+  childProcess = spawn(NODE_BIN, ['index.js'], { cwd: path.join(__dirname, '..'), stdio: ['ignore', childLogFd, childLogFd], env: Object.assign({}, process.env, { PATH: '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin' }) });
+
+  // 超时自动停止：避免卡住阻塞后续定时
+  var maxDuration = (SCHEDULE.maxDuration || 120) * 60 * 1000;
+  var killTimer = setTimeout(function() {
+    if (childProcess) {
+      appLog('==== 托盘看门狗: 运行超过 ' + (maxDuration / 60000) + ' 分钟, 强制停止 ====');
+      console.log('[Tray] 运行超时 (' + (maxDuration/60000) + '分钟)，强制停止');
+      notifyWecom('⏱ 自动投递超时被强制停止（运行超过 ' + (maxDuration / 60000) + ' 分钟）\n时间: ' + new Date().toLocaleString('zh-CN'));
+      childProcess.kill('SIGTERM');
+      setTimeout(function() {
+        if (childProcess) { childProcess.kill('SIGKILL'); childProcess = null; }
+      }, 5000);
+    }
+  }, maxDuration);
+
+  childProcess.on('exit', function(code, signal) {
     isRunning = false;
+    clearTimeout(killTimer);
     updateTrayMenu();
-    if (code !== 0) new Notification({ title: '自动投递', body: '异常退出 (代码: ' + code + ')' }).show();
+    // 2026-10-03: 去掉旧的 code!==null 排除 — 被信号杀死(SIGKILL/SIGTERM)时 code 就是 null,
+    // 那正是卡死事故的典型退出方式, 之前被这条判断静默掉了。
+    if (code !== 0) {
+      var desc = 'code=' + code + (signal ? ' signal=' + signal : '');
+      appLog('==== 子进程退出: ' + desc + ' ====');
+      new Notification({ title: '自动投递', body: '异常退出 (' + desc + ')' }).show();
+      notifyWecom('⚠️ 自动投递异常退出 — ' + desc + '\n时间: ' + new Date().toLocaleString('zh-CN') + '\n日志: ~/Downloads/job-auto-apply/logs/');
+    } else {
+      appLog('==== 子进程正常结束 ====');
+    }
+    scheduleNextRun();
   });
   isRunning = true;
   if (statusInterval) clearInterval(statusInterval);
@@ -410,10 +394,16 @@ function startAll(scheduleMode) {
 
 function runSingle(accountId) {
   if (isRunning) return;
-  childProcess = spawnNode(['index.js', '--account', accountId]);
-  childProcess.stdout.on('data', function(d) { console.log(d.toString()); });
-  childProcess.stderr.on('data', function(d) { console.error(d.toString()); });
-  childProcess.on('exit', function() { isRunning = false; updateTrayMenu(); });
+  var NODE_BIN = process.env.AUTO_APPLY_NODE || '/usr/local/bin/node';
+  var rsFd = openRunLogFd();
+  appLog('==== 托盘单独运行账号 ' + accountId + ' ====');
+  childProcess = spawn(NODE_BIN, ['index.js', '--account', accountId], { cwd: path.join(__dirname, '..'), stdio: ['ignore', rsFd, rsFd], env: Object.assign({}, process.env, { PATH: '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin' }) });
+  childProcess.on('exit', function(code, signal) {
+    isRunning = false;
+    updateTrayMenu();
+    appLog('==== 单独运行结束 code=' + code + (signal ? ' signal=' + signal : '') + ' ====');
+    if (code !== 0) notifyWecom('⚠️ 自动投递(单独运行)异常退出 code=' + code + (signal ? ' signal=' + signal : '') + '\n时间: ' + new Date().toLocaleString('zh-CN'));
+  });
   isRunning = true;
   if (statusInterval) clearInterval(statusInterval);
   statusInterval = setInterval(updateTrayMenu, 3000);
@@ -512,7 +502,7 @@ ipcMain.on('schedule-saved', function(ev, dataStr) {
     var rangeStr = (data.ranges || []).map(function(r) { return r.start + '~' + r.end; }).join(', ');
     // 保存到文件并重载定时
     var s = JSON.stringify({ days: data.days || [], ranges: data.ranges || [] });
-    fs.writeFileSync(SCHEDULE_FILE, s);
+    fs.writeFileSync(path.join(__dirname, '..', 'config', 'schedule-data.json'), s);
     clearSchedule();
     setupSchedule();
     new Notification({
@@ -591,8 +581,6 @@ app.whenReady().then(function() {
   tray = new Tray(icon);
   tray.setPressedImage(icon);
   updateTrayMenu();
-  // 首次启动自动打开配置窗口（作为登录/主界面）
-  openLoginWindow();
   // 启动时检查是否需要运行
   tryStartSchedule();
   // 排好下次定时

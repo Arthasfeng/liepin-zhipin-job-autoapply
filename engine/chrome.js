@@ -1,20 +1,38 @@
 const { spawn } = require('child_process');
 
+// 单次 CDP 调用超时（毫秒）。超过即 reject，让上层循环重新拿回控制权。
+// 2026-10-03 事故加固：原实现 cmd() 永不超时，一次 WS 回复丢失 = 整个账号永久挂起，
+// 且 index.js 的健康时钟（3/5/15分钟）只在循环里检查，卡在 await 上根本轮不到。
+var DEFAULT_OP_TIMEOUT = 20000;
+// /json 探测超时
+var CONNECT_FETCH_TIMEOUT = 3000;
+// WS 建连超时
+var CONNECT_WS_TIMEOUT = 5000;
+
 class ChromeEngine {
   constructor(opts) {
     this.port = (opts && opts.remoteDebugPort) || 9222;
     this.path = (opts && opts.chromePath) || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
     this.dataDir = (opts && opts.userDataDir) || '/tmp/auto-apply-chrome';
+    this.opTimeout = (opts && opts.opTimeout) || DEFAULT_OP_TIMEOUT;
     this.proc = null;
     this.ws = null;
     this._mid = 0;
     this._pend = {};
+    this._logger = (opts && opts.logger) || null;
+    this.timeoutCount = 0;
+    this.dead = false;
+  }
+
+  _log(m) {
+    if (!this._logger) return;
+    try { this._logger('[engine:' + this.port + '] ' + m); } catch (e) {}
   }
 
   async start(userDataDir) {
     var me = this;
     if (userDataDir) this.dataDir = userDataDir;
-    return new Promise(function(resolve) {
+    return new Promise(function (resolve) {
       me.proc = spawn(me.path, [
         '--user-data-dir=' + me.dataDir,
         '--remote-debugging-port=' + me.port,
@@ -25,48 +43,100 @@ class ChromeEngine {
         '--window-size=1280,800',
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
       var ok = false;
-      var h = function(d) { if (!ok && d.toString().indexOf('DevTools') >= 0) { ok = true; resolve(); } };
+      var h = function (d) { if (!ok && d.toString().indexOf('DevTools') >= 0) { ok = true; resolve(); } };
       me.proc.stdout.on('data', h);
       me.proc.stderr.on('data', h);
-      setTimeout(function() { if (!ok) { ok = true; resolve(); } }, 8000);
+      me.proc.on('exit', function (code, sig) { me._log('Chrome 进程退出 code=' + code + ' signal=' + sig); });
+      setTimeout(function () { if (!ok) { ok = true; resolve(); } }, 8000);
     });
   }
 
   async connect() {
-    // 拿到第一个 page 的 WS URL，直接连
+    // 拿到第一个 page 的 WS URL，直接连（每次 fetch 都带超时，避免探测阶段挂死）
     for (var i = 0; i < 20; i++) {
+      var ctl = new AbortController();
+      var t = setTimeout(function () { ctl.abort(); }, CONNECT_FETCH_TIMEOUT);
       try {
-        var r = await fetch('http://127.0.0.1:' + this.port + '/json');
+        var r = await fetch('http://127.0.0.1:' + this.port + '/json', { signal: ctl.signal });
         var ts = await r.json();
-        var p = ts.find(function(t) { return t.type === 'page'; });
-        if (p && p.webSocketDebuggerUrl) { return this._connectWS(p.webSocketDebuggerUrl); }
-      } catch(e) {}
+        var p = ts.find(function (t2) { return t2.type === 'page'; });
+        if (p && p.webSocketDebuggerUrl) { clearTimeout(t); return await this._connectWS(p.webSocketDebuggerUrl); }
+      } catch (e) {
+        if (i === 0 || i % 5 === 4) this._log('connect 第' + (i + 1) + '次未就绪: ' + (e && e.message));
+      } finally {
+        clearTimeout(t);
+      }
       await this.sleep(500);
     }
-    throw new Error('cannot find page');
+    throw new Error('cannot find page on port ' + this.port);
   }
 
   _connectWS(url) {
     var me = this;
-    return new Promise(function(resolve, reject) {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return; settled = true;
+        try { if (me.ws) me.ws.close(); } catch (e) {}
+        me.ws = null;
+        reject(new Error('CDP_WS_TIMEOUT ' + CONNECT_WS_TIMEOUT + 'ms'));
+      }, CONNECT_WS_TIMEOUT);
       me.ws = new WebSocket(url);
       me._mid = 0;
       me._pend = {};
-      me.ws.addEventListener('message', function(e) {
+      me.ws.addEventListener('message', function (e) {
         var m = JSON.parse(e.data);
-        if (m.id && me._pend[m.id]) { me._pend[m.id](m); delete me._pend[m.id]; }
+        if (m.id && me._pend[m.id]) { var cb = me._pend[m.id]; delete me._pend[m.id]; cb(m); }
       });
-      me.ws.addEventListener('open', function() { resolve(me); });
-      me.ws.addEventListener('error', reject);
+      me.ws.addEventListener('open', function () { if (settled) return; settled = true; clearTimeout(timer); resolve(me); });
+      me.ws.addEventListener('error', function (e) {
+        if (settled) return; settled = true; clearTimeout(timer);
+        reject(new Error('CDP_WS_ERROR'));
+      });
+      me.ws.addEventListener('close', function () {
+        // 连接断开：所有挂起调用立即失败，避免无限等待
+        var keys = Object.keys(me._pend);
+        keys.forEach(function (k) { var cb = me._pend[k]; delete me._pend[k]; cb({ __closed: true }); });
+        if (!settled) { settled = true; clearTimeout(timer); reject(new Error('CDP_WS_CLOSED')); }
+      });
     });
   }
 
-  cmd(method, params) {
+  /** 核心：所有页面操作都经过这里，带超时，永不无限等待 */
+  cmd(method, params, timeoutMs) {
     var me = this;
-    return new Promise(function(resolve) {
+    var to = timeoutMs || this.opTimeout;
+    return new Promise(function (resolve, reject) {
+      if (!me.ws) return reject(new Error('CDP_NO_WS'));
+      if (me.dead) return reject(new Error('CDP_ENGINE_DEAD'));
       var id = ++me._mid;
-      me._pend[id] = resolve;
-      me.ws.send(JSON.stringify({ id: id, method: method, params: params || {} }));
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        delete me._pend[id];
+        me.timeoutCount++;
+        me._log('CDP 超时 ' + to + 'ms: ' + method + ' (累计超时 ' + me.timeoutCount + ' 次)');
+        reject(new Error('CDP_TIMEOUT ' + method + ' after ' + to + 'ms'));
+      }, to);
+      me._pend[id] = function (m) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (m && m.__closed) {
+          return reject(new Error('CDP_CONN_CLOSED ' + method));
+        }
+        resolve(m);
+      };
+      try {
+        me.ws.send(JSON.stringify({ id: id, method: method, params: params || {} }));
+      } catch (e) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        delete me._pend[id];
+        reject(new Error('CDP_SEND_FAIL ' + method + ': ' + (e && e.message)));
+      }
     });
   }
 
@@ -87,37 +157,40 @@ class ChromeEngine {
   }
 
   async mouseMove(x, y) {
-    await this.cmd('Input.dispatchMouseEvent', { type:'mouseMoved', x, y, button:'none', pointerType:'mouse' });
+    await this.cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x, y: y, button: 'none', pointerType: 'mouse' });
   }
 
   async mouseClick(x, y) {
-    await this.cmd('Input.dispatchMouseEvent', { type:'mousePressed', x, y, button:'left', clickCount:1 });
-    await this.cmd('Input.dispatchMouseEvent', { type:'mouseReleased', x, y, button:'left', clickCount:1 });
+    await this.cmd('Input.dispatchMouseEvent', { type: 'mousePressed', x: x, y: y, button: 'left', clickCount: 1 });
+    await this.cmd('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x, y: y, button: 'left', clickCount: 1 });
   }
 
   async rect(sel) {
     return this.evaluate('(function(){var e=document.querySelector("' + sel + '");if(!e)return null;var r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2,w:r.width,h:r.height}})()');
   }
 
-  sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+  sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   kill() {
-    // 1. 先关闭 WebSocket
-    if (this.ws) { try { this.ws.close(); } catch(e) {} this.ws = null; }
+    this.dead = true;
+    // 1. 先关闭 WebSocket（会让挂起调用立即失败）
+    if (this.ws) { try { this.ws.close(); } catch (e) {} this.ws = null; }
     // 2. 尝试通过 Node child_process kill
-    if (this.proc) { try { this.proc.kill('SIGKILL'); } catch(e) {} this.proc = null; }
+    if (this.proc) { try { this.proc.kill('SIGKILL'); } catch (e) {} this.proc = null; }
     // 3. 关键：按端口杀 Chrome（防止进程残留）
     try {
       var port = this.port;
       var execSync = require('child_process').execSync;
-      // 找到占用端口的 Chrome PID 并杀掉
+      // 找到占用端口的 Chrome PID 并杀掉（排除自身，2026-09-12 事故加固）
       var out = execSync('lsof -ti :' + port + ' 2>/dev/null', { timeout: 3000 }).toString().trim();
       if (out) {
-        out.split('\n').forEach(function(pid) {
-          try { process.kill(parseInt(pid), 'SIGKILL'); } catch(e) {}
+        out.split('\n').forEach(function (pid) {
+          var p = parseInt(pid, 10);
+          if (!p || p === process.pid || p === process.ppid) return;
+          try { process.kill(p, 'SIGKILL'); } catch (e) {}
         });
       }
-    } catch(e) {}
+    } catch (e) {}
   }
 }
 
