@@ -67,6 +67,9 @@ function tally(evt) {
 /** 翻页计数 */
 function page() { if (_cur) _cur.counts.pages++; }
 
+/** 跳过计数（"跳过"也是本轮节奏的一部分, 不能让它显示成 0 —— 会误导相关性分析） */
+function skip() { if (_cur) _cur.counts.skipped++; }
+
 /** 记录一次识别结果。影子模式: 只记录 + （L2 以上时才）告警, 不做任何干预 */
 function signal(sig, extra) {
   if (!_cur || !sig || !sig.level) return;
@@ -121,4 +124,4 @@ function roundEnd(extra) {
   return { ...obs, maxLevel: done.maxLevel, signals: done.signals };
 }
 
-module.exports = { init, roundStart, roundEnd, tally, page, signal, LEVELS, ORDER };
+module.exports = { init, roundStart, roundEnd, tally, page, skip, signal, LEVELS, ORDER };

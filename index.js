@@ -581,8 +581,8 @@ class Runner {
         // 旧语义会把"整页都是已处理过"的正常轮次误判成卡死 —— 实测每轮都被自己的
         // 卡死自检在 4 分钟处中止, 导致"看着像没跑、其实是跑了一半被杀"。
         bumpProgress('Boss 处理卡片 ' + (i+1) + '/' + totalCards);
-        if (statuses[i] === 'skip_title') { process.stdout.write('\u23ed'); kwStats.skip++; continue; }
-        if (statuses[i] === 'skip_blacklist') { process.stdout.write('\u23ed'); kwStats.skip++; continue; }
+        if (statuses[i] === 'skip_title') { process.stdout.write('\u23ed'); kwStats.skip++; risk.skip(); continue; }
+        if (statuses[i] === 'skip_blacklist') { process.stdout.write('\u23ed'); kwStats.skip++; risk.skip(); continue; }
         if (statuses[i] === 'skip') continue;
         if (statuses[i] !== 'chat' && statuses[i] !== 'new') continue;
 
@@ -609,7 +609,7 @@ class Runner {
           this._saveState({ stats: kwStats });
           saveDailyStats(this.acct, kwStats.success + kwStats.fail + kwStats.skip, kwStats.success, kwStats.fail, kwStats.skip);
         } else if (r.status === 'skip') {
-          process.stdout.write('\u23ed'); kwStats.skip++;
+          process.stdout.write('\u23ed'); kwStats.skip++; risk.skip();
         } else if (r.status === 'paused') {
           process.stdout.write('\u274c'); kwStats.fail++;
           log(''); log('['+this.acct.name+'] ⏸ '+r.reason+'，冻结此账号');
@@ -796,7 +796,7 @@ class Runner {
         // 快速跳过
         if (statuses[i] === 'skip' || statuses[i] === 'skip_title') {
           process.stdout.write('\u23ed');
-          kwStats.skip++;
+          kwStats.skip++; risk.skip();
           continue;
         }
 
@@ -826,7 +826,7 @@ class Runner {
           kwStats.partial++;
         } else if (r.status === 'skip') {
           process.stdout.write('\u23ed');
-          kwStats.skip++;
+          kwStats.skip++; risk.skip();
         } else {
           process.stdout.write('\u274c');
           kwStats.fail++;
