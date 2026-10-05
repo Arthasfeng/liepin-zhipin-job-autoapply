@@ -1,0 +1,105 @@
+[
+  {
+    "id": "liepin-a",
+    "name": "猎聘A账号",
+    "platform": "liepin",
+    "profileDir": "/tmp/auto-apply/liepin-a",
+    "keywords": {
+      "search": [
+        "新零售总经理",
+        "新零售总监",
+        "新零售负责人",
+        "新零售总裁",
+        "电商总经理",
+        "电商总监",
+        "电商总裁",
+        "会员总经理",
+        "互联网COO"
+      ],
+      "jobTitle": [
+        "总经理",
+        "负责人",
+        "总监",
+        "COO",
+        "CEO",
+        "副总"
+      ]
+    },
+    "greeting": "贵公司该岗位要求和方向和我匹配，比较感兴趣，附件简历中有我详细的经历和专业管理经验，方便您可以先看一下，期待与您进一步沟通。",
+    "enabled": true
+  },
+  {
+    "id": "boss-a",
+    "name": "Boss直聘A账号",
+    "platform": "boss",
+    "profileDir": "/tmp/auto-apply-chrome",
+    "keywords": {
+      "search": [
+        "总经理",
+        "合伙人",
+        "负责人",
+        "总监",
+        "COO",
+        "CEO",
+        "副总"
+      ],
+      "jobTitle": [
+        "新零售",
+        "电商",
+        "会员",
+        "互联网"
+      ]
+    },
+    "greeting": "您好，看到贵公司在找相关岗位候选人，我发现和我有匹配，方便沟通下吗？",
+    "enabled": true
+  },
+  {
+    "id": "liepin-b",
+    "name": "猎聘B账号",
+    "platform": "liepin",
+    "profileDir": "/tmp/auto-apply/liepin-b",
+    "keywords": {
+      "search": [
+        "客满中心总经理",
+        "客户满意中心",
+        "客服总监",
+        "客服总经理",
+        "服务体验总监"
+      ],
+      "jobTitle": [
+        "总经理",
+        "负责人",
+        "总监",
+        "副总",
+        "COO",
+        "首席",
+        "体验官",
+        "运营官"
+      ]
+    },
+    "greeting": "贵公司该岗位要求和方向和我匹配，比较感兴趣，附件简历中有我详细的经历和专业管理经验，方便您可以先看一下，期待与您进一步沟通。",
+    "enabled": true
+  },
+  {
+    "id": "boss-b",
+    "name": "Boss直聘B账号",
+    "platform": "boss",
+    "profileDir": "/tmp/auto-apply/boss-b",
+    "keywords": {
+      "search": [
+        "新零售总经理",
+        "新零售总监",
+        "客服总监",
+        "电商总经理",
+        "电商总监"
+      ],
+      "jobTitle": [
+        "总经理",
+        "总监",
+        "负责人"
+      ]
+    },
+    "greeting": "您好，看到贵公司在找相关岗位候选人，我发现和我有匹配，方便沟通下吗？",
+    "enabled": true
+  }
+]

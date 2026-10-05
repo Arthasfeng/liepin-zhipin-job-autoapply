@@ -876,6 +876,20 @@ class Runner {
   }
 }
 
+// 2026-10-05: profile 原来放在 /tmp/auto-apply/ —— macOS 会清理几天未访问的 /tmp 文件,
+// 这正是"Boss 会话修好又坏"的根因: 整份 profile 目录被系统删掉(boss-a 已消失),
+// 而每天在用的 liepin-a/b 因为持续被访问才活下来。
+// 统一映射到持久目录; 只在代码层重写路径, 不动 config/accounts.js(含凭据)。
+var PROFILE_BASE = require('path').join(process.env.HOME || '/Users/danzaipaidui', 'Library', 'Application Support', 'auto-apply', 'profiles');
+function persistentProfileDir(dir, accountId) {
+  var s = String(dir || '');
+  var m = /^\/tmp\/auto-apply\/(.+)$/.exec(s);
+  if (m) return require('path').join(PROFILE_BASE, m[1]);
+  if (/^\/tmp\/auto-apply-chrome/.test(s)) return require('path').join(PROFILE_BASE, accountId || 'chrome-default');
+  if (!s) return require('path').join(PROFILE_BASE, accountId || 'default');
+  return s;
+}
+
 async function main() {
   log('=== 本轮启动 pid=' + process.pid + ' argv=' + JSON.stringify(process.argv.slice(2)) + ' ===');
   log('=== node=' + process.version + ' cwd=' + process.cwd() + ' ===');
@@ -929,6 +943,8 @@ async function main() {
         return;
       }
       var port = 9222 + i;
+      // profile 统一走持久目录（不再放 /tmp，见 persistentProfileDir 注释）
+      a.profileDir = persistentProfileDir(a.profileDir || CHROME_CONFIG.userDataDir, a.id);
       var eng = new ChromeEngine({remoteDebugPort: port, chromePath: CHROME_CONFIG.path, logger: trace});
       _allEngines.push(eng);
       // 启动前扫清残留: 端口占用 + profile 陈旧锁（2026-10-03 加固）
@@ -936,19 +952,27 @@ async function main() {
         var swept = sweepStaleChrome(a.profileDir || CHROME_CONFIG.userDataDir, port);
         if (swept.length) log('['+a.name+'] 清理残留 Chrome (port:' + port + '): ' + swept.join(','));
       } catch(e) {}
+      var runner = null;
       try {
-        await eng.start(a.profileDir || CHROME_CONFIG.userDataDir);
+        await eng.start(a.profileDir);
         await eng.connect();
         log('['+a.name+'] Chrome 就绪 (port:'+port+')');
-        await new Runner(a, eng).run().catch(function(e) {
+        runner = new Runner(a, eng);
+        await runner.run().catch(function(e) {
           log('['+a.name+'] 错误: '+e.message);
         });
         log('['+a.name+'] 完成');
       } catch(e) {
         log('['+a.name+'] 启动失败: '+e.message);
       } finally {
-        // 关闭 Chrome 窗口，避免泄漏
-        eng.kill();
+        if (runner && runner._loginFailed) {
+          // 2026-10-05: 登录态失效时保留浏览器窗口 —— 否则窗口一关, 人根本无从下手扫码/过验证
+          _keepOpenPorts.push(port);
+          log('['+a.name+'] ⏸ 保留浏览器窗口待人工登录 (端口 '+port+' | profile: '+a.profileDir+')');
+          log('['+a.name+']   操作指引: 在该窗口完成扫码/验证码登录, 下个周期自动恢复投递');
+        } else {
+          eng.kill();   // 关闭 Chrome 窗口，避免泄漏
+        }
         releaseLock(a.id);
       }
     })();
@@ -988,12 +1012,20 @@ async function main() {
     log('本轮无账号启动(实例被跳过)，直接退出');
     process.exit(0);
   }
-  log('60秒后自动关闭 Chrome...');
-  await new Promise(function(r) { setTimeout(r, 60000); });
+  if (_keepOpenPorts.length) {
+    log('有 ' + _keepOpenPorts.length + ' 个账号等待人工登录, 窗口保留 → 跳过收尾等待与清理');
+  } else {
+    log('60秒后自动关闭 Chrome...');
+    await new Promise(function(r) { setTimeout(r, 60000); });
+  }
 
   // 清理所有账号的 Chrome（端口 9222 起）
   for (var i = 0; i < accounts.length; i++) {
     var port = 9222 + i;
+    if (_keepOpenPorts.indexOf(port) >= 0) {
+      log('保留端口 ' + port + ' 的浏览器窗口（待人工登录）, 本轮不清理');
+      continue;
+    }
     try {
       var pids = require('child_process').execSync('lsof -ti :' + port + ' 2>/dev/null', { timeout: 3000 }).toString().trim();
       if (pids) pids.split('\n').forEach(function(pid) { var p = parseInt(pid, 10); if (p && p !== process.pid && p !== process.ppid) { try { process.kill(p, 'SIGKILL'); } catch(e) {} } });
@@ -1022,6 +1054,8 @@ process.on('unhandledRejection', function(e) {
 
 // 全局信号处理：确保 Chrome 被清理
 var _allEngines = [];
+// 2026-10-05: 登录失效时保留的浏览器窗口端口（供人工登录, 收尾时跳过清理）
+var _keepOpenPorts = [];
 process.on('SIGTERM', function() { _allEngines.forEach(function(e) { if (e) e.kill(); }); process.exit(0); });
 process.on('SIGINT', function() { _allEngines.forEach(function(e) { if (e) e.kill(); }); process.exit(0); });
 
