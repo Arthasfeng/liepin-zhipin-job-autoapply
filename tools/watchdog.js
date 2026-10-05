@@ -20,11 +20,15 @@ var path = require('path');
 var https = require('https');
 
 var ROOT = path.join(__dirname, '..');
-var LOG_DIR = path.join(ROOT, 'logs');
-var HEARTBEAT = '/tmp/auto-apply-heartbeat.json';
+// 2026-10-05: 允许测试注入独立目录。此前测试直接读写 logs/ —— 在真实机器上跑时
+// 既会读到真实日志(断言假设失效), 又误删过生产的 watchdog.log / watchdog-state.json。
+var LOG_DIR = process.env.AUTO_APPLY_LOG_DIR || path.join(ROOT, 'logs');
+var HEARTBEAT = process.env.AUTO_APPLY_HEARTBEAT || '/tmp/auto-apply-heartbeat.json';
 var SCHEDULE = path.join(ROOT, 'config', 'schedule-data.json');
 var STATE = path.join(LOG_DIR, 'watchdog-state.json');
 var COOLDOWN_MS = 30 * 60 * 1000;
+// 每类告警可单独设冷却（服务端掉线是"慢事件", 6 小时提醒一次足够, 避免刷屏）
+var COOLDOWN_OVERRIDE = { 'board-down': 6 * 60 * 60 * 1000 };
 var DAY_MAP = [6, 0, 1, 2, 3, 4, 5];   // JS getDay(0=周日) → 周一=0 的索引
 
 function log(m) {
@@ -50,7 +54,8 @@ function saveState(s) { try { fs.mkdirSync(LOG_DIR, { recursive: true }); fs.wri
 function alertOnce(key, text) {
   var st = loadState();
   var now = Date.now();
-  if (st[key] && now - st[key] < COOLDOWN_MS) { log('冷却中, 跳过告警 ' + key); return false; }
+  var cd = COOLDOWN_OVERRIDE[key] || COOLDOWN_MS;
+  if (st[key] && now - st[key] < cd) { log('冷却中, 跳过告警 ' + key); return false; }
   st[key] = now;
   saveState(st);
   var url = webhook();
@@ -59,7 +64,7 @@ function alertOnce(key, text) {
     var body = JSON.stringify({ msgtype: 'text', text: { content: text } });
     var u = new URL(url);
     var req = https.request({
-      hostname: u.hostname, path: u.pathname + u.search, method: 'POST',
+      hostname: u.hostname, path: u.pathname + u.search, method: 'POST', family: 4,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
     }, function (res) { res.resume(); log('告警已发送 ' + key + ' status=' + res.statusCode); });
     req.on('error', function (e) { log('告警发送失败 ' + key + ': ' + e.message); });
@@ -111,14 +116,34 @@ function checks(nowIn) {
     }
   } catch (e) { log('检查B失败: ' + e.message); }
 
-  // ---- C) 今日日志异常 ----
+  // ---- C) 今日日志异常（增量扫描：只看上次检查之后新增的行）----
+  // 2026-10-05 修复: 原来每次都取"最后 150 行"重新判定, 于是同一条 STALL/异常退出
+  // 被反复发现 → 冷却一到又告警 → 变成"不断报警"的风暴(实测每 30 分钟一条)。
+  // 现在记录"已扫到哪个字节", 只对新增内容判定。
   try {
-    var t = readLog(new Date(now));
     var todayStr = ymd(new Date(now));
-    var tail = t.split('\n').slice(-150).join('\n');
-    if (/STALL:/.test(tail)) issues.push({ key: 'stall-log', text: '🛑 日志出现卡死中止记录(STALL)\n请看 ~/Downloads/job-auto-apply/logs/run-' + todayStr + '.log' });
-    if (/FATAL|未捕获异常/.test(tail)) issues.push({ key: 'fatal', text: '💀 自动投递进程崩溃(FATAL)\n' + tail.split('\n').filter(function (l) { return /FATAL|未捕获/.test(l); }).slice(-3).join('\n').slice(0, 400) });
-    if (/异常退出|子进程退出: code=/.test(tail)) issues.push({ key: 'abnormal-exit', text: '⚠️ 自动投递异常退出\n' + tail.split('\n').filter(function (l) { return /异常退出|子进程退出/.test(l); }).slice(-3).join('\n').slice(0, 400) });
+    var logPath = logFileFor(new Date(now));
+    var size = 0;
+    try { size = fs.statSync(logPath).size; } catch (e) {}
+    var st2 = loadState();
+    var scanKey = 'scanned:' + todayStr;
+    var from = st2[scanKey] || 0;
+    if (size < from) from = 0;                 // 换天/被截断 → 重头扫
+    if (size > from) {
+      var fd = fs.openSync(logPath, 'r');
+      var buf = Buffer.alloc(size - from);
+      fs.readSync(fd, buf, 0, buf.length, from);
+      fs.closeSync(fd);
+      var seg = buf.toString('utf8');
+      var lines = seg.split('\n');
+      if (/STALL:/.test(seg)) issues.push({ key: 'stall-log', text: '🛑 日志出现卡死中止记录(STALL)\n请看 ~/Downloads/job-auto-apply/logs/run-' + todayStr + '.log' });
+      var fat = lines.filter(function (l) { return /FATAL|未捕获异常/.test(l); }).slice(-3).join('\n');
+      if (fat) issues.push({ key: 'fatal', text: '💀 自动投递进程崩溃(FATAL)\n' + fat.slice(0, 400) });
+      var ab = lines.filter(function (l) { return /异常退出|子进程退出: code=/.test(l); }).slice(-3).join('\n');
+      if (ab) issues.push({ key: 'abnormal-exit', text: '⚠️ 自动投递异常退出\n' + ab.slice(0, 400) });
+      st2[scanKey] = size;
+      saveState(st2);
+    }
   } catch (e) { log('检查C失败: ' + e.message); }
 
   // ---- D) 数据静默（最近几天有运行, 但一次成功都没有）----
@@ -139,15 +164,74 @@ function checks(nowIn) {
   return issues;
 }
 
+/** E) 服务端可达性（看板 /api/health）—— 2026-10-05 新增
+ *  背景: NAS 重启后看板服务没自启, data.organicomm.com 变成 502/530,
+ *  客户端上报静默积压却没有任何告警。这条独立探测服务端, 掉线 6 小时最多提醒一次。 */
+function boardCheck(attempt) {
+  attempt = attempt || 1;
+  return new Promise(function (resolve) {
+    var url = process.env.JOB_BOARD_URL || 'https://data.organicomm.com';
+    var settled = false;
+    function giveUp(detail) {
+      if (settled) return;
+      settled = true;
+      if (attempt < 3) {                       // 单次网络抖动不代表服务端挂了 → 隔 3 秒重试
+        setTimeout(function () { resolve(boardCheck(attempt + 1)); }, 3000);
+        return;
+      }
+      // 2026-10-05 实测: 这台机器到 Cloudflare 的链路成片抖动（同一分钟内 curl 4/5 超时、
+      // node 5/5 正常），单次不可达毫无意义 —— 必须连续多次巡检都不可达才值得打扰人。
+      var st = loadState();
+      var streak = (st['board-fail-streak'] || 0) + 1;
+      st['board-fail-streak'] = streak;
+      saveState(st);
+      if (streak < 3) {
+        log('看板探测失败 第' + streak + '/3 次（疑似链路抖动, 暂不告警）: ' + detail);
+        resolve([]);
+        return;
+      }
+      resolve([{ key: 'board-down',
+        text: '🌐 看板服务端连续 ' + streak + ' 次巡检不可达 — ' + url + '\n' + (detail || '') +
+          '\n客户端上报会积压(本地缓冲, 数据不丢但看板停更)\n检查: NAS 在线? / job-board 进程在跑? / Cloudflare 隧道?' }]);
+    }
+    function success() {
+      if (settled) return;
+      settled = true;
+      var st = loadState();
+      if (st['board-fail-streak']) { st['board-fail-streak'] = 0; saveState(st); }
+      resolve([]);
+    }
+    try {
+      var u = new URL(url + '/api/health');
+      // family:4 必须显式指定（2026-10-05 实测）: node 默认会走 DNS 返回的 IPv6 地址,
+      // 而本机 IPv6 出网不通 → 12 秒超时/ECONNRESET, 误报"看板不可达";
+      // 同机 curl 200 是因为它回退 IPv4。强制 IPv4 后稳定 200。
+      var req = https.request({ hostname: u.hostname, path: u.pathname, method: 'GET', timeout: 12000, family: 4,
+        headers: { 'User-Agent': 'auto-apply-watchdog/1.0' } }, function (res) {
+        var body = '';
+        res.on('data', function (d) { body += d; });
+        res.on('end', function () {
+          if (res.statusCode === 200 && /"ok"\s*:\s*true/.test(body)) success();
+          else giveUp('HTTP ' + res.statusCode + ' ' + body.slice(0, 120));
+        });
+      });
+      req.on('timeout', function () { try { req.destroy(); } catch (e) {} giveUp('请求超时 (12s)'); });
+      req.on('error', function (e) { giveUp('连接错误: ' + e.message); });
+      req.end();
+    } catch (e) { giveUp('异常: ' + e.message); }
+  });
+}
+
 if (require.main === module) {
-  var issues = checks();
-  if (!issues.length) { log('巡检正常'); }
-  else {
+  (async function () {
+    var issues = checks();
+    try { issues = issues.concat(await boardCheck()); } catch (e) {}
+    if (!issues.length) { log('巡检正常'); return; }
     issues.forEach(function (it) {
       log('发现问题 [' + it.key + ']: ' + it.text.split('\n')[0]);
       alertOnce(it.key, it.text + '\n时间: ' + new Date().toLocaleString('zh-CN'));
     });
-  }
+  })();
 }
 
-module.exports = { checks: checks, alertOnce: alertOnce };
+module.exports = { checks: checks, alertOnce: alertOnce, boardCheck: boardCheck };

@@ -10,7 +10,7 @@ const fs = require('fs');
 // 看板采集安全包装: 采集失败绝不阻断投递主流程 (旁路设计)
 function safeRecord(evt) {
   try { jobBoard.record(evt); } catch (e) { /* 静默忽略采集错误 */ }
-  // 只有"真投递成功"才算进度（跳过/扫描不算, 否则会掩盖卡死）2026-10-03
+  // 投递成功额外记一次进度（每张卡的"处理完"由调用方 bumpProgress, 见 _runPages/_runBossPages）
   try { if (evt && evt.event_type === 'applied') bumpProgress('投递成功 ' + (evt.account || '')); } catch (e) {}
 }
 
@@ -32,11 +32,19 @@ function _write(m) {
 function log(m) { console.log('[' + new Date().toLocaleTimeString() + '] ' + m); _write(m); }
 function trace(m) { _write(m); }
 function dumpRing(reason) {
-  _write('===== ' + reason + ' — 最近动作回放 =====');
-  for (var _i = 0; _i < _ring.length; _i++) _write('  | ' + _ring[_i]);
+  // 2026-10-05 修复: 原来用 _write 逐行倾倒, 而 _write 又会往 _ring 里 push,
+  // 于是"倾倒的内容"被再次倾倒 → 自我嵌套、日志爆炸(实测涨到 72KB 且层层嵌套)。
+  // 现在先快照, 并直接写文件, 绕开环形缓冲。
+  var snap = _ring.slice();
+  try { fs.appendFileSync(LOG_FILE, '[' + new Date().toISOString() + '] ===== ' + reason + ' — 最近动作回放 (' + snap.length + ' 条) =====\n'); } catch (e) {}
+  for (var _i = 0; _i < snap.length; _i++) {
+    try { fs.appendFileSync(LOG_FILE, '  | ' + snap[_i] + '\n'); } catch (e) {}
+  }
 }
 
-// 进度心跳（供卡死自检 + 外部看门狗使用）: 只有"真进度"才刷新, 跳过卡片不算
+// 进度心跳（供卡死自检 + 外部看门狗使用）
+// 2026-10-05 修正语义: 进度 = "处理完一张卡"(含跳过/失败), 或"投递成功/切换模式"。
+// 真卡死 = 卡片指针不再前进; 而不是"没有成功投递"(整页已处理过是正常现象)。
 var HEARTBEAT_FILE = '/tmp/auto-apply-heartbeat.json';
 var _lastProgressAt = Date.now();
 var _lastProgressWhat = '启动';
@@ -297,10 +305,14 @@ class Runner {
    */
   async _confirmLoggedOut() {
     var d1 = await this._diagnoseLogin();
-    if (d1.state !== 'logged_out' || !d1.strong) return false;
-    await sleep(5000);
-    var d2 = await this._diagnoseLogin();
-    if (d2.state !== 'logged_out' || !d2.strong) return false;
+    var d2 = null;
+    if (d1.state === 'logged_out' && d1.strong) {
+      await sleep(5000);
+      d2 = await this._diagnoseLogin();
+    }
+    // 2026-10-05: 两次判定都落盘, 事后能看清"为什么判失效"(命中了哪个特征)
+    try { trace('登录态诊断: d1=' + d1.state + '[' + d1.why + ']' + (d2 ? (' d2=' + d2.state + '[' + d2.why + ']') : '')); } catch (e) {}
+    if (!d2 || d2.state !== 'logged_out' || !d2.strong) return false;
     this._loginDiagWhy = d2.why;
     return true;
   }
@@ -365,13 +377,15 @@ class Runner {
       ).catch(()=>({}));
 
       if (info && info.c > 0) {
-        log('['+a.name+'] 已登录'); break;
+        // 2026-10-05: 原来这里写"已登录"是误导 —— 它只证明"卡片加载出来了"。
+        // 真实登录态由下面的 _confirmLoggedOut() 单独判定(两平台未登录也能看到卡片)。
+        log('['+a.name+'] 卡片已加载 '+info.c+' 张'); break;
       }
       if (info && info.b > 5000 && (info.u.indexOf('zhaopin') > 0 || info.u.indexOf('zhipin') > 0)) {
         for (var w = 0; w < 30; w++) {
           await sleep(1000);
           var ck = await this.engine.evaluate('document.querySelectorAll("'+cardSel+'").length');
-          if (ck > 0) { log('['+a.name+'] 已登录'); break; }
+          if (ck > 0) { log('['+a.name+'] 卡片已加载 '+ck+' 张'); break; }
         }
         break;
       }
@@ -395,11 +409,15 @@ class Runner {
     if (await this._confirmLoggedOut()) {
       this._loginFailed = true;
       log('['+a.name+'] ❌ 确认登录态失效: ' + (this._loginDiagWhy || ''));
+      // 2026-10-05: 告警必须带"怎么修"——否则收到告警也不知道从哪下手(实测就是这个坑)
       this._alert('login-fail-' + a.id,
         '❌ 登录态失效 — ' + a.name + ' (' + a.id + ')\n' +
+        '平台: ' + a.platform + ' | 调试端口: ' + ((this.engine && this.engine.port) || '?') + '\n' +
         '依据: ' + (this._loginDiagWhy || '') + '\n' +
         '时间: ' + new Date().toLocaleString('zh-CN') + '\n' +
-        '请重新登录该账号后再运行', true);
+        '怎么修: 在 Mac Mini 上用该 profile 打开 Chrome, 手工登录(扫码/过验证):\n' +
+        '  ' + ((this.acct.profileDir || (this.engine && this.engine.dataDir)) || '?') + '\n' +
+        '(登录态会被本程序复用, 下个周期自动恢复该账号投递)', true);
       return;   // 已确认未登录 → 跳过该账号, 不空跑浪费调度时间
     }
 
@@ -550,6 +568,10 @@ class Runner {
 
       // 处理可见的卡片
       for (var i = 0; i < totalCards && this.running; i++) {
+        // 2026-10-05: 进度 = "卡片指针在前进"(含跳过/失败/快速跳过), 而不是"只有投递成功"。
+        // 旧语义会把"整页都是已处理过"的正常轮次误判成卡死 —— 实测每轮都被自己的
+        // 卡死自检在 4 分钟处中止, 导致"看着像没跑、其实是跑了一半被杀"。
+        bumpProgress('Boss 处理卡片 ' + (i+1) + '/' + totalCards);
         if (statuses[i] === 'skip_title') { process.stdout.write('\u23ed'); kwStats.skip++; continue; }
         if (statuses[i] === 'skip_blacklist') { process.stdout.write('\u23ed'); kwStats.skip++; continue; }
         if (statuses[i] === 'skip') continue;
@@ -748,6 +770,8 @@ class Runner {
       log('['+this.acct.name+'] 卡片: '+n+' 张');
 
       for (var i = 0; i < n && this.running; i++) {
+        // 2026-10-05: 进度 = "卡片指针在前进"(含跳过/失败), 见 Boss 侧同款注释
+        bumpProgress('猎聘处理卡片 ' + (i+1) + '/' + n);
         // 快速跳过
         if (statuses[i] === 'skip' || statuses[i] === 'skip_title') {
           process.stdout.write('\u23ed');
