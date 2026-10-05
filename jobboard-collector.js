@@ -162,10 +162,14 @@ function noteUploadRecovered() {
  *  才从本地队列移除; 失败 / 中途被杀 / 网络断开一律原样保留, 等通了再一起上报。
  *  (原实现先 splice 摘除再发送 —— 进程被强杀时这批数据就地蒸发) */
 let _inflight = false;
+const MAX_BATCH = parseInt(process.env.JOB_BOARD_MAX_BATCH, 10) || 5000;
+                                 // 单次上报最多 5000 条（≈2MB, 远低于服务端 20MB 上限）,
+                                 // 积压多时自动分批补齐, 保证巨额积压也一定发得出去
+                                 // （可用 JOB_BOARD_MAX_BATCH 覆盖, 便于测试分批逻辑）
 function flush() {
   if (!_enabled || _buffer.length === 0 || _inflight) return Promise.resolve();
   _inflight = true;
-  const batch = _buffer.slice();
+  const batch = _buffer.slice(0, MAX_BATCH);
   const payload = JSON.stringify({ client: _clientName, events: batch });
   return new Promise((resolve) => {
     try {

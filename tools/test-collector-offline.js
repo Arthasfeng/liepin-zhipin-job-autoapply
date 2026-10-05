@@ -113,8 +113,21 @@ function ok(msg) { console.log('  ✅ ' + msg); pass++; }
   assert(tmps.length === 0, '正常写入后不应残留 .tmp 文件');
   ok('原子写入正常（无 .tmp 残留）');
 
+  // ---------- 阶段 6: 巨额积压分批补齐（不因单次体积上限卡死）----------
+  console.log('阶段 6: 分批补齐');
+  process.env.JOB_BOARD_MAX_BATCH = '5';                    // 强制每批 5 条, 便于验证分批
+  delete require.cache[require.resolve('../jobboard-collector')];
+  var jb2 = require('../jobboard-collector');
+  jb2.init('batch-test');
+  received.length = 0;
+  for (var b = 1; b <= 12; b++) jb2.record({ platform: 'liepin', event_type: 'scanned', job_title: '分批' + b });
+  for (var r = 0; r < 4; r++) await jb2.flush();             // 12 条 / 每批 5 → 需要 4 次（含 1 次空转）
+  var got = received.filter(function (e) { return String(e.job_title || '').indexOf('分批') === 0; }).length;
+  assert(got === 12, '分批上报必须补齐全部 12 条（实际 ' + got + '）');
+  ok('积压 12 条 / 每批上限 5 条 → 分次全部补齐');
+
   await stopServer();
-  console.log('\n全部通过（' + pass + ' 项断言 / 5 个阶段）   临时目录: ' + T);
+  console.log('\n全部通过（' + pass + ' 项断言 / 6 个阶段）   临时目录: ' + T);
   process.exit(0);
 })().catch(function (e) {
   console.error('测试失败: ' + e.message);
