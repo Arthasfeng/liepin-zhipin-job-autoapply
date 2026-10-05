@@ -17,7 +17,11 @@ const https = require('https');
 
 // ====== 配置 ======
 const SERVER_URL = process.env.JOB_BOARD_URL || 'https://data.organicomm.com';
-const BUFFER_FILE = path.join(os.tmpdir(), 'job-board-buffer.json');
+// 2026-10-05: 缓冲区从 /tmp 迁到持久目录 —— /tmp 会被 macOS 定期清理, 未发出的数据
+// 会随之消失（profile 就是这么丢的）。首次在新位置找不到文件时会自动继承旧缓冲。
+const PERSIST_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'auto-apply');
+const BUFFER_FILE = path.join(PERSIST_DIR, 'job-board-buffer.json');
+const LEGACY_BUFFER_FILE = path.join(os.tmpdir(), 'job-board-buffer.json');
 const FLUSH_INTERVAL_MS = 10 * 60 * 1000;  // 10分钟刷一次
 const MAX_BUFFER = 2000;
 
@@ -27,14 +31,17 @@ let _clientName = '';
 
 function loadBuffer() {
   try {
-    if (fs.existsSync(BUFFER_FILE)) {
-      _buffer = JSON.parse(fs.readFileSync(BUFFER_FILE, 'utf8'));
+    var f = BUFFER_FILE;
+    if (!fs.existsSync(f) && fs.existsSync(LEGACY_BUFFER_FILE)) f = LEGACY_BUFFER_FILE;  // 一次性继承旧缓冲
+    if (fs.existsSync(f)) {
+      _buffer = JSON.parse(fs.readFileSync(f, 'utf8'));
     }
   } catch (e) { _buffer = []; }
 }
 
 function saveBuffer() {
   try {
+    fs.mkdirSync(path.dirname(BUFFER_FILE), { recursive: true });
     fs.writeFileSync(BUFFER_FILE, JSON.stringify(_buffer));
   } catch (e) {}
 }
@@ -113,6 +120,15 @@ function recordReplied(acct, info) {
   });
 }
 
+// 2026-10-05: 上报失败后 60 秒重试一次 —— 链路有间歇抖动, 单次失败不代表真的不通;
+// 只重试一次, 之后交给 10 分钟定期 flush, 避免链路上长时间不通时反复打。
+let _retryTimer = null;
+function scheduleRetry() {
+  if (_retryTimer) return;
+  _retryTimer = setTimeout(function () { _retryTimer = null; flush(); }, 60000);
+  if (_retryTimer.unref) _retryTimer.unref();
+}
+
 /** 异步 flush 到服务端 */
 function flush() {
   if (!_enabled || _buffer.length === 0) return Promise.resolve();
@@ -124,6 +140,8 @@ function flush() {
       const mod = url.protocol === 'https:' ? https : http;
       const req = mod.request(url, {
         method: 'POST',
+        family: 4,   // 2026-10-05: node 默认走 DNS 里的 IPv6 地址（本机 IPv6 不通）→ 超时;
+                     // 同机 curl 正常是因为它会回退 IPv4。这是"上报失败"的主要来源。
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
       }, (res) => {
         let body = '';
@@ -135,6 +153,7 @@ function flush() {
             console.log('[JobBoard] 上报失败 HTTP ' + res.statusCode);
             // 失败重新入队
             try { _buffer = JSON.parse(payload).events.concat(_buffer); saveBuffer(); } catch(e){}
+            scheduleRetry();
           }
           resolve();
         });
@@ -142,6 +161,7 @@ function flush() {
       req.on('error', (err) => {
         console.log('[JobBoard] 上报错误 ' + err.message);
         try { _buffer = JSON.parse(payload).events.concat(_buffer); saveBuffer(); } catch(e){}
+        scheduleRetry();
         resolve();
       });
       // 超时保护: 服务端无响应时避免 flush 永久挂起 (2026-09-16)
@@ -163,9 +183,9 @@ function flushSync() {
     // 2026-09-16 修复: 原实现用异步 http.request + 立即清空 buffer,
     // 进程退出会中断未发出的请求 → 数据永久丢失。改用 curl 同步发送。
     require('child_process').execSync(
-      "curl -s -m 10 -X POST " + JSON.stringify(SERVER_URL + '/api/upload') +
+      "curl -s -m 20 -X POST " + JSON.stringify(SERVER_URL + '/api/upload') +
       " -H 'Content-Type: application/json' --data-binary @-",
-      { input: payload, timeout: 12000, stdio: ['pipe', 'ignore', 'ignore'] }
+      { input: payload, timeout: 25000, stdio: ['pipe', 'ignore', 'ignore'] }
     );
     _buffer = [];
     saveBuffer();

@@ -980,7 +980,9 @@ async function main() {
 
   // ===== 卡死自检 + 心跳（2026-10-03 加固）=====
   // 旧的 120 分钟看门狗只按墙钟杀进程, 粒度粗且不落现场;
-  // 这里按"真进度"判定: 4 分钟无成功投递/模式切换 → 判定卡死, 杀浏览器并中止本轮。
+  // 这里按"真进度"判定: 7 分钟卡片指针不前进 → 判定卡死, 杀浏览器并中止本轮。
+  // (2026-10-05: 阈值由 4 分钟放宽到 7 分钟 —— 实测单个关键词正常耗时就有 237 秒,
+  //  且这条链路网络/平台抖动是常态, 宁可晚几分钟发现, 也不要误杀正常轮次)
   bumpProgress('本轮启动');
   var _hbTimer = setInterval(function() {
     try {
@@ -992,7 +994,7 @@ async function main() {
   _hbTimer.unref();
   var _stallTimer = setInterval(function() {
     var idle = Date.now() - _lastProgressAt;
-    if (idle < 4 * 60 * 1000) return;
+    if (idle < 7 * 60 * 1000) return;   // 2026-10-05: 4 分钟 → 7 分钟, 给抖动留余量
     dumpRing('STALL 检测: ' + Math.round(idle / 1000) + ' 秒无进度');
     log('STALL: ' + Math.round(idle / 1000) + ' 秒无任何进度 → 强制中止本轮 (杀掉浏览器, 等下周期重跑)');
     try {
