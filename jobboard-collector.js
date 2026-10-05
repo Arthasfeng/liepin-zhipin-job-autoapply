@@ -29,20 +29,32 @@ let _buffer = [];
 let _enabled = false;
 let _clientName = '';
 
+/** 读取本地缓冲。三条保证（用户 2026-10-05 明确要求：服务端不通期间的数据必须全部留在本地）:
+ *  1) 新位置没有就从旧位置(/tmp)继承, 不丢历史积压
+ *  2) 文件解析失败(例如写入中途被杀)只备份、不删除
+ *  3) 绝不因为"读失败"就当作没有数据 */
 function loadBuffer() {
+  var f = BUFFER_FILE, legacy = false;
   try {
-    var f = BUFFER_FILE;
-    if (!fs.existsSync(f) && fs.existsSync(LEGACY_BUFFER_FILE)) f = LEGACY_BUFFER_FILE;  // 一次性继承旧缓冲
-    if (fs.existsSync(f)) {
-      _buffer = JSON.parse(fs.readFileSync(f, 'utf8'));
-    }
-  } catch (e) { _buffer = []; }
+    if (!fs.existsSync(f) && fs.existsSync(LEGACY_BUFFER_FILE)) { f = LEGACY_BUFFER_FILE; legacy = true; }
+    if (!fs.existsSync(f)) return;
+    var arr = JSON.parse(fs.readFileSync(f, 'utf8'));
+    _buffer = Array.isArray(arr) ? arr : [];
+    if (legacy && _buffer.length) { saveBuffer(); console.log('[JobBoard] 已继承旧位置缓冲 ' + _buffer.length + ' 条'); }
+  } catch (e) {
+    try { if (fs.existsSync(f)) fs.renameSync(f, f + '.corrupt-' + Date.now()); } catch (e2) {}
+    _buffer = [];
+    console.log('[JobBoard] 缓冲文件解析失败 → 已备份为 .corrupt-*, 未丢弃');
+  }
 }
 
+/** 原子写: 先写临时文件再改名, 崩溃不会留下半截 JSON 把积压数据毁掉 */
 function saveBuffer() {
   try {
     fs.mkdirSync(path.dirname(BUFFER_FILE), { recursive: true });
-    fs.writeFileSync(BUFFER_FILE, JSON.stringify(_buffer));
+    var tmp = BUFFER_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(_buffer));
+    fs.renameSync(tmp, BUFFER_FILE);
   } catch (e) {}
 }
 
@@ -129,11 +141,32 @@ function scheduleRetry() {
   if (_retryTimer.unref) _retryTimer.unref();
 }
 
-/** 异步 flush 到服务端 */
+/** 上报失败/恢复本身也是要采集的"真实问题"（用户 2026-10-05: 坚持走公网多用户模式,
+ *  就是要让这类真实故障在数据里暴露出来）。只记首次失败 + 一次恢复, 避免失败时雪崩。 */
+let _failCount = 0, _failSince = 0;
+function noteUploadFailure(reason) {
+  _failCount++;
+  if (!_failSince) _failSince = Date.now();
+  if (_failCount === 1) {
+    try { record({ platform: 'system', event_type: 'upload_failure', status: 'failed', reason: '服务端不可达: ' + String(reason).slice(0, 120) }); } catch (e) {}
+  }
+}
+function noteUploadRecovered() {
+  if (!_failCount) return;
+  var sec = Math.round((Date.now() - (_failSince || Date.now())) / 1000);
+  try { record({ platform: 'system', event_type: 'upload_recovered', status: 'ok', reason: '断流 ' + sec + ' 秒后恢复, 期间失败 ' + _failCount + ' 次' }); } catch (e) {}
+  _failCount = 0; _failSince = 0;
+}
+
+/** 异步 flush 到服务端。核心保证（用户 2026-10-05 要求）: 只有服务端**确认收到**之后
+ *  才从本地队列移除; 失败 / 中途被杀 / 网络断开一律原样保留, 等通了再一起上报。
+ *  (原实现先 splice 摘除再发送 —— 进程被强杀时这批数据就地蒸发) */
+let _inflight = false;
 function flush() {
-  if (!_enabled || _buffer.length === 0) return Promise.resolve();
-  const payload = JSON.stringify({ client: _clientName, events: _buffer.splice(0, _buffer.length) });
-  saveBuffer();
+  if (!_enabled || _buffer.length === 0 || _inflight) return Promise.resolve();
+  _inflight = true;
+  const batch = _buffer.slice();
+  const payload = JSON.stringify({ client: _clientName, events: batch });
   return new Promise((resolve) => {
     try {
       const url = new URL(SERVER_URL + '/api/upload');
@@ -147,21 +180,30 @@ function flush() {
         let body = '';
         res.on('data', d => body += d);
         res.on('end', () => {
+          var acked = 0;
           if (res.statusCode >= 200 && res.statusCode < 300) {
-            console.log('[JobBoard] 上报成功 ' + body);
+            try { acked = parseInt((JSON.parse(body) || {}).received, 10) || 0; } catch (e) { acked = 0; }
+            if (acked <= 0) acked = batch.length;      // 兼容只回 {ok:true} 的老服务端
+          }
+          if (acked > 0) {
+            _buffer = _buffer.slice(acked);            // 期间新记录的事件在尾部, 不受影响
+            saveBuffer();
+            console.log('[JobBoard] 上报成功 ' + acked + ' 条 ' + String(body).slice(0, 80));
+            noteUploadRecovered();
           } else {
-            console.log('[JobBoard] 上报失败 HTTP ' + res.statusCode);
-            // 失败重新入队
-            try { _buffer = JSON.parse(payload).events.concat(_buffer); saveBuffer(); } catch(e){}
+            console.log('[JobBoard] 上报失败 HTTP ' + res.statusCode + ' —— 数据保留在本地, 待服务端恢复后重发');
+            noteUploadFailure('HTTP ' + res.statusCode);
             scheduleRetry();
           }
+          _inflight = false;
           resolve();
         });
       });
       req.on('error', (err) => {
-        console.log('[JobBoard] 上报错误 ' + err.message);
-        try { _buffer = JSON.parse(payload).events.concat(_buffer); saveBuffer(); } catch(e){}
+        console.log('[JobBoard] 上报错误 ' + err.message + ' —— 数据保留在本地, 待服务端恢复后重发');
+        noteUploadFailure(err.message);
         scheduleRetry();
+        _inflight = false;
         resolve();
       });
       // 超时保护: 服务端无响应时避免 flush 永久挂起 (2026-09-16)
@@ -169,7 +211,10 @@ function flush() {
       req.write(payload);
       req.end();
     } catch (e) {
-      try { _buffer = JSON.parse(payload).events.concat(_buffer); saveBuffer(); } catch(e2){}
+      console.log('[JobBoard] 上报异常 ' + e.message + ' —— 数据保留在本地');
+      noteUploadFailure(e.message);
+      scheduleRetry();
+      _inflight = false;
       resolve();
     }
   });
@@ -182,16 +227,18 @@ function flushSync() {
   try {
     // 2026-09-16 修复: 原实现用异步 http.request + 立即清空 buffer,
     // 进程退出会中断未发出的请求 → 数据永久丢失。改用 curl 同步发送。
-    require('child_process').execSync(
-      "curl -s -m 20 -X POST " + JSON.stringify(SERVER_URL + '/api/upload') +
+    // 2026-10-05: 加 -f（4xx/5xx 视为失败）+ 校验服务端回执 —— 只有真被接收才清本地队列。
+    const out = require('child_process').execSync(
+      "curl -sf -m 20 -X POST " + JSON.stringify(SERVER_URL + '/api/upload') +
       " -H 'Content-Type: application/json' --data-binary @-",
-      { input: payload, timeout: 25000, stdio: ['pipe', 'ignore', 'ignore'] }
-    );
+      { input: payload, timeout: 25000, stdio: ['pipe', 'pipe', 'ignore'] }
+    ).toString();
+    if (!/"ok"\s*:\s*true/.test(out)) throw new Error('服务端未确认: ' + String(out).slice(0, 120));
     _buffer = [];
     saveBuffer();
     console.log('[JobBoard] 退出前同步上报成功 (' + JSON.parse(payload).events.length + ' 条)');
   } catch (e) {
-    console.log('[JobBoard] 退出前同步上报失败(保留buffer待下次重发): ' + e.message);
+    console.log('[JobBoard] 退出前同步上报失败(数据保留在本地, 下次运行继续重发): ' + e.message);
     saveBuffer();
   }
 }
