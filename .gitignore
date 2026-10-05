@@ -1,16 +1,3 @@
+logs/
 node_modules/
-.tmp/
 *.log
-.DS_Store
-*.swp
-*.swo
-/tmp/auto-apply-*
-tray/tray-icon.png
-tray/gen-icon.js
-.hermes/
-METHODOLOGY.md
-VERSION.md
-config/accounts-data.json
-config/schedule-data.json
-config/notify.local.json
-dist/
