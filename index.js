@@ -10,7 +10,6 @@ const fs = require('fs');
 // 看板采集安全包装: 采集失败绝不阻断投递主流程 (旁路设计)
 function safeRecord(evt) {
   try { jobBoard.record(evt); } catch (e) { /* 静默忽略采集错误 */ }
-  try { risk.tally(evt); } catch (e) { /* 风控计数（旁路） */ }
   // 投递成功额外记一次进度（每张卡的"处理完"由调用方 bumpProgress, 见 _runPages/_runBossPages）
   try { if (evt && evt.event_type === 'applied') bumpProgress('投递成功 ' + (evt.account || '')); } catch (e) {}
 }
@@ -63,7 +62,6 @@ function bumpProgress(what) {
 // 只识别 + 只记录, 不改变任何投递行为; 数据走同一采集通道（继承"服务端不通也不丢"的保证）。
 // 分级/信号词典见 risk/levels.js, 识别器见 risk/detector.js, 观测记录见 risk/recorder.js。
 var risk = require('./risk/recorder');
-risk.init({ record: safeRecord, trace: trace, ring: function () { return _ring.slice(); } });
 
 // 启动前扫清残留: 上一轮被强杀后留下的 Chrome 孤儿进程 + profile 陈旧锁,
 // 会让本轮继续异常(端口被占/profile 被锁/接到僵尸页)。2026-10-03 加固。
@@ -182,9 +180,11 @@ function saveDailyStats(acct, scanned, success, fail, skip, skipBreakdown) {
 }
 
 class Runner {
-  constructor(acct, engine) {
+  constructor(acct, engine, riskRecorder) {
     this.acct = acct;
     this.engine = engine;
+    // 风控观测实例（每账号一个, 并发隔离 —— 见 risk/recorder.js 顶部注释）
+    this.risk = riskRecorder || risk.create({ record: safeRecord, trace: trace });
     this.config = require('./config/defaults');
     this.flow = null;
     this.running = true;
@@ -222,6 +222,12 @@ class Runner {
     }
 
     reportStatus(this.acct, { status: 'idle', stats: this.flow ? this.flow.stats : {} });
+  }
+
+  /** 采集一个投递结果（旁路计数进本轮风控观测） */
+  record(evt) {
+    safeRecord(evt);
+    try { if (this.risk) this.risk.tally(evt); } catch (e) {}
   }
 
   /** 保存当前运行状态（断点续传）*/
@@ -581,8 +587,8 @@ class Runner {
         // 旧语义会把"整页都是已处理过"的正常轮次误判成卡死 —— 实测每轮都被自己的
         // 卡死自检在 4 分钟处中止, 导致"看着像没跑、其实是跑了一半被杀"。
         bumpProgress('Boss 处理卡片 ' + (i+1) + '/' + totalCards);
-        if (statuses[i] === 'skip_title') { process.stdout.write('\u23ed'); kwStats.skip++; risk.skip(); continue; }
-        if (statuses[i] === 'skip_blacklist') { process.stdout.write('\u23ed'); kwStats.skip++; risk.skip(); continue; }
+        if (statuses[i] === 'skip_title') { process.stdout.write('\u23ed'); kwStats.skip++; this.risk.skip(); continue; }
+        if (statuses[i] === 'skip_blacklist') { process.stdout.write('\u23ed'); kwStats.skip++; this.risk.skip(); continue; }
         if (statuses[i] === 'skip') continue;
         if (statuses[i] !== 'chat' && statuses[i] !== 'new') continue;
 
@@ -594,7 +600,7 @@ class Runner {
 
         // 看板采集: 上报每张卡片的处理结果 (2026-09-22 新增 status/reason, 让"跳过原因"可见)
         if (r) {
-          safeRecord({
+          this.record({
             account: this.acct.name || '', platform: 'boss', keyword: this._kw || '',
             event_type: r.status === 'success' ? 'applied' : 'scanned',
             job_title: (r.info && r.info.title) || '', company: (r.info && r.info.company) || '',
@@ -609,7 +615,7 @@ class Runner {
           this._saveState({ stats: kwStats });
           saveDailyStats(this.acct, kwStats.success + kwStats.fail + kwStats.skip, kwStats.success, kwStats.fail, kwStats.skip);
         } else if (r.status === 'skip') {
-          process.stdout.write('\u23ed'); kwStats.skip++; risk.skip();
+          process.stdout.write('\u23ed'); kwStats.skip++; this.risk.skip();
         } else if (r.status === 'paused') {
           process.stdout.write('\u274c'); kwStats.fail++;
           log(''); log('['+this.acct.name+'] ⏸ '+r.reason+'，冻结此账号');
@@ -760,9 +766,12 @@ class Runner {
   /** 风控识别（影子模式）: 只读当前页面并记录, 绝不点击/修改/打断投递 */
   async _riskProbe(extra) {
     try {
-      var sig = await require('./risk/detector').detect(this.engine);
-      risk.page();
-      risk.signal(sig, extra || {});
+      // 影子模式绝不能拖慢投递: 识别加 5 秒超时, 卡住就放弃这一次观测
+      var sig = await Promise.race([
+        require('./risk/detector').detect(this.engine),
+        new Promise(function (_, rej) { setTimeout(function () { rej(new Error('risk probe timeout')); }, 5000); }),
+      ]);
+      if (this.risk) { this.risk.page(); this.risk.signal(sig, extra || {}); }
       return sig;
     } catch (e) { return null; }
   }
@@ -796,7 +805,7 @@ class Runner {
         // 快速跳过
         if (statuses[i] === 'skip' || statuses[i] === 'skip_title') {
           process.stdout.write('\u23ed');
-          kwStats.skip++; risk.skip();
+          kwStats.skip++; this.risk.skip();
           continue;
         }
 
@@ -808,7 +817,7 @@ class Runner {
 
         // 看板采集: 猎聘每张卡片的处理结果 (2026-09-22 新增 status/reason)
         if (r) {
-          safeRecord({
+          this.record({
             account: this.acct.name || '', platform: 'liepin', keyword: typeof k !== 'undefined' ? k : '',
             event_type: r.status === 'success' ? 'applied' : 'scanned',
             job_title: (r.info && r.info.title) || '', company: (r.info && r.info.company) || '',
@@ -826,7 +835,7 @@ class Runner {
           kwStats.partial++;
         } else if (r.status === 'skip') {
           process.stdout.write('\u23ed');
-          kwStats.skip++; risk.skip();
+          kwStats.skip++; this.risk.skip();
         } else {
           process.stdout.write('\u274c');
           kwStats.fail++;
@@ -974,8 +983,9 @@ async function main() {
         if (swept.length) log('['+a.name+'] 清理残留 Chrome (port:' + port + '): ' + swept.join(','));
       } catch(e) {}
       var runner = null;
-      // 风控观测: 这一轮的节奏/并发现场（用户 2026-10-05: 同 IP 多账号并发 = 高危变量）
-      risk.roundStart({
+      // 风控观测: 每账号一个实例（并发隔离）+ 这一轮的节奏/并发现场（同 IP 多账号并发 = 高危变量）
+      var rk = risk.create({ record: safeRecord, trace: trace });
+      rk.roundStart({
         account: a.id, platform: a.platform,
         gapMs: (a.antiFraud && a.antiFraud.minCardGap) || (APP_CONFIG.antiFraud && APP_CONFIG.antiFraud.minCardGap) || 0,
         concurrency: accounts.length,
@@ -985,7 +995,7 @@ async function main() {
         await eng.start(a.profileDir);
         await eng.connect();
         log('['+a.name+'] Chrome 就绪 (port:'+port+')');
-        runner = new Runner(a, eng);
+        runner = new Runner(a, eng, rk);
         await runner.run().catch(function(e) {
           log('['+a.name+'] 错误: '+e.message);
         });
@@ -994,7 +1004,7 @@ async function main() {
         log('['+a.name+'] 启动失败: '+e.message);
       } finally {
         try {
-          var _rr = risk.roundEnd({});
+          var _rr = rk.roundEnd({});
           if (_rr) log('['+a.name+'] 风控观测: 最高 ' + _rr.maxLevel + ' | 扫描 ' + _rr.scanned + ' 投递 ' + _rr.applied + ' | 时长 ' + _rr.duration_sec + 's');
         } catch (e) {}
         if (runner && runner._loginFailed) {

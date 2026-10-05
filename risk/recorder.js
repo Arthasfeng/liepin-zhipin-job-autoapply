@@ -14,20 +14,20 @@
  */
 const { LEVELS, ORDER, maxLevel } = require('./levels');
 
-let _dep = { record: () => {}, trace: () => {}, ring: () => [] };
-let _cur = null;
-
-function init(dep) {
-  if (dep && typeof dep.record === 'function') _dep.record = dep.record;
-  if (dep && typeof dep.trace === 'function') _dep.trace = dep.trace;
-  if (dep && typeof dep.ring === 'function') _dep.ring = dep.ring;
-}
+// 并发安全（2026-10-05 review 修复）: 每账号一个实例（create 工厂）。
+// index.js 用 Promise.all 并行跑多账号, 旧实现的模块级单例 _cur 会被并发覆盖——
+// A 的 roundStart 被 B 顶掉, A 的 tally/signal/roundEnd 全记到 B 头上, 甚至读到 null。
+function create(dep) {
+  dep = dep || {};
+  const record = (typeof dep.record === 'function') ? dep.record : function () {};
+  const trace = (typeof dep.trace === 'function') ? dep.trace : function () {};
+  let _cur = null;
 
 function emit(evt) {
   // 统一走采集通道（platform:'risk' 让服务端能把风控数据与投递数据分开存放/统计，
   // 避免污染"职场经济"的职位与行业口径）
   try {
-    _dep.record(Object.assign({
+    record(Object.assign({
       platform: 'risk',
       account: (_cur && _cur.account) || '',
       keyword: (_cur && _cur.keyword) || '',
@@ -90,7 +90,7 @@ function signal(sig, extra) {
     card_index: (extra && extra.cardIndex) || 0,
     page: (_cur.counts && _cur.counts.pages) || 0,
   });
-  try { _dep.trace('[risk] 识别到 ' + sig.level + ' (' + (sig.hits || []).join(',') + ') ' + (sig.url || '')); } catch (e) {}
+  try { trace('[risk] 识别到 ' + sig.level + ' (' + (sig.hits || []).join(',') + ') ' + (sig.url || '')); } catch (e) {}
 }
 
 /** 每轮结束: 输出一条观测（这一轮"怎么跑的 + 跑出什么结果 + 遇到什么风控"）*/
@@ -124,4 +124,7 @@ function roundEnd(extra) {
   return { ...obs, maxLevel: done.maxLevel, signals: done.signals };
 }
 
-module.exports = { init, roundStart, roundEnd, tally, page, skip, signal, LEVELS, ORDER };
+  return { roundStart, roundEnd, tally, page, skip, signal };
+}
+
+module.exports = { create, LEVELS, ORDER, maxLevel };

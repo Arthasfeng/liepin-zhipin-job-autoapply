@@ -7,6 +7,7 @@
  *  2) 识别器健壮性: 假引擎/异常页面 → 不抛错、不影响主流程
  *  3) 影子模式红线: 页面探针必须**只读**（不含点击/赋值/派发事件等任何写操作）
  *  4) 记录形状: 轮次开始/信号/轮次结束的字段完整（服务端要靠这些字段做相关性分析）
+ *  5) 并发隔离: 多个账号并行时, 各自实例不串数据（2026-10-05 review 修复回归）
  */
 var assert = require('assert');
 var fs = require('fs');
@@ -100,16 +101,16 @@ ok('L4 优先级最高（宁可判高不可漏）');
   // ---------- 4) 记录形状 ----------
   console.log('4) 记录形状（服务端相关性分析的输入）');
   var out = [];
-  recorder.init({ record: function (e) { out.push(e); }, trace: function () {} });
-  recorder.roundStart({ account: 'liepin-a', platform: 'liepin', gapMs: 2000, concurrency: 4, modes: ['新零售', '电商运营'] });
-  recorder.tally({ event_type: 'scanned' });
-  recorder.tally({ event_type: 'scanned' });
-  recorder.tally({ event_type: 'applied' });
-  recorder.tally({ event_type: 'failed' });
-  recorder.page();
-  recorder.skip(); recorder.skip();
-  recorder.signal({ level: 'L2', hits: ['captcha'], url: 'https://x/captcha', ts: new Date().toISOString() });
-  var end = recorder.roundEnd({});
+  var rk = recorder.create({ record: function (e) { out.push(e); }, trace: function () {} });
+  rk.roundStart({ account: 'liepin-a', platform: 'liepin', gapMs: 2000, concurrency: 4, modes: ['新零售', '电商运营'] });
+  rk.tally({ event_type: 'scanned' });
+  rk.tally({ event_type: 'scanned' });
+  rk.tally({ event_type: 'applied' });
+  rk.tally({ event_type: 'failed' });
+  rk.page();
+  rk.skip(); rk.skip();
+  rk.signal({ level: 'L2', hits: ['captcha'], url: 'https://x/captcha', ts: new Date().toISOString() });
+  var end = rk.roundEnd({});
   assert(out.length === 3, '应产生 开始/信号/结束 三条记录, 实际 ' + out.length);
   var st = out[0], sg = out[1], en = out[2];
   assert(st.event_type === 'risk_round_start' && st.platform === 'risk', '开始记录形状');
@@ -123,11 +124,32 @@ ok('L4 优先级最高（宁可判高不可漏）');
   assert(end.maxLevel === 'L2' && end.signals['captcha'] === 1, 'roundEnd 返回值应含汇总');
   ok('三条记录字段完整（节奏/并发/结果/速率/风控汇总）');
 
+  // ---------- 5) 并发隔离（2026-10-05 review 修复回归） ----------
+  console.log('5) 并发隔离（多账号不串数据）');
+  var outA = [], outB = [];
+  var ra = recorder.create({ record: function (e) { outA.push(e); } });
+  var rb = recorder.create({ record: function (e) { outB.push(e); } });
+  ra.roundStart({ account: 'A', platform: 'liepin', gapMs: 1000, concurrency: 2 });
+  rb.roundStart({ account: 'B', platform: 'boss', gapMs: 3000, concurrency: 2 });
+  ra.tally({ event_type: 'scanned' });
+  rb.tally({ event_type: 'applied' });
+  rb.tally({ event_type: 'applied' });
+  ra.signal({ level: 'L2', hits: ['captcha'] });
+  var ea = ra.roundEnd({});
+  var eb = rb.roundEnd({});
+  assert(outA.length === 3 && outB.length === 2, '两实例各自记录(3/2), 互不串, 实际 ' + outA.length + '/' + outB.length);
+  assert(ea.account === 'A' && eb.account === 'B', '账号字段不串');
+  assert(ea.scanned === 1 && ea.applied === 0, 'A 只计自己的 scanned');
+  assert(eb.applied === 2 && eb.scanned === 0, 'B 只计自己的 applied');
+  assert(ea.maxLevel === 'L2' && eb.maxLevel === 'L0', '等级不串');
+  assert(ea.gap_ms === 1000 && eb.gap_ms === 3000, '节奏参数不串');
+  ok('两个并发实例互不串数据（旧单例会在此处失败）');
+
   // 影子保证: 记录失败不影响调用方
-  recorder.init({ record: function () { throw new Error('通道炸了'); } });
-  recorder.roundStart({ account: 'x', platform: 'liepin' });
-  recorder.signal({ level: 'L2', hits: ['captcha'] });
-  recorder.roundEnd({});
+  var rk2 = recorder.create({ record: function () { throw new Error('通道炸了'); } });
+  rk2.roundStart({ account: 'x', platform: 'liepin' });
+  rk2.signal({ level: 'L2', hits: ['captcha'] });
+  rk2.roundEnd({});
   ok('记录通道异常时也不抛错（旁路设计）');
 
   console.log('\n全部通过（' + pass + ' 项）');
