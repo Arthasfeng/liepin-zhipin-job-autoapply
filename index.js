@@ -10,6 +10,7 @@ const fs = require('fs');
 // 看板采集安全包装: 采集失败绝不阻断投递主流程 (旁路设计)
 function safeRecord(evt) {
   try { jobBoard.record(evt); } catch (e) { /* 静默忽略采集错误 */ }
+  try { risk.tally(evt); } catch (e) { /* 风控计数（旁路） */ }
   // 投递成功额外记一次进度（每张卡的"处理完"由调用方 bumpProgress, 见 _runPages/_runBossPages）
   try { if (evt && evt.event_type === 'applied') bumpProgress('投递成功 ' + (evt.account || '')); } catch (e) {}
 }
@@ -57,6 +58,12 @@ function bumpProgress(what) {
     }));
   } catch (e) {}
 }
+
+// ===== 风控层（影子模式, 2026-10-05）=====
+// 只识别 + 只记录, 不改变任何投递行为; 数据走同一采集通道（继承"服务端不通也不丢"的保证）。
+// 分级/信号词典见 risk/levels.js, 识别器见 risk/detector.js, 观测记录见 risk/recorder.js。
+var risk = require('./risk/recorder');
+risk.init({ record: safeRecord, trace: trace, ring: function () { return _ring.slice(); } });
 
 // 启动前扫清残留: 上一轮被强杀后留下的 Chrome 孤儿进程 + profile 陈旧锁,
 // 会让本轮继续异常(端口被占/profile 被锁/接到僵尸页)。2026-10-03 加固。
@@ -564,6 +571,8 @@ class Runner {
       // 检测当前可见卡片（不滚动）
       var statuses = await this.flow.getCardStatuses();
       var totalCards = statuses.length;
+      // 风控识别（影子）: 每轮读一次, 只记录
+      await this._riskProbe();
       var hasWork = false;
 
       // 处理可见的卡片
@@ -748,6 +757,16 @@ class Runner {
    *  - 最后一页检测 → 跳出循环换关键词
    *  - 弹窗广告自动关闭
    */
+  /** 风控识别（影子模式）: 只读当前页面并记录, 绝不点击/修改/打断投递 */
+  async _riskProbe(extra) {
+    try {
+      var sig = await require('./risk/detector').detect(this.engine);
+      risk.page();
+      risk.signal(sig, extra || {});
+      return sig;
+    } catch (e) { return null; }
+  }
+
   async _runPages(greeting) {
     var page = 1;
     var lastPageReached = false;
@@ -763,6 +782,8 @@ class Runner {
       await this.flow.scrollToLoad();
       var statuses = await this.flow.getCardStatuses();
       var n = statuses.length;
+      // 风控识别（影子）: 每页读一次, 只记录
+      await this._riskProbe();
       if (n === 0) {
         log('['+this.acct.name+'] 无卡片，切换关键词');
         lastPageReached = true; break;
@@ -953,6 +974,13 @@ async function main() {
         if (swept.length) log('['+a.name+'] 清理残留 Chrome (port:' + port + '): ' + swept.join(','));
       } catch(e) {}
       var runner = null;
+      // 风控观测: 这一轮的节奏/并发现场（用户 2026-10-05: 同 IP 多账号并发 = 高危变量）
+      risk.roundStart({
+        account: a.id, platform: a.platform,
+        gapMs: (a.antiFraud && a.antiFraud.minCardGap) || (APP_CONFIG.antiFraud && APP_CONFIG.antiFraud.minCardGap) || 0,
+        concurrency: accounts.length,
+        modes: keywords,
+      });
       try {
         await eng.start(a.profileDir);
         await eng.connect();
@@ -965,6 +993,10 @@ async function main() {
       } catch(e) {
         log('['+a.name+'] 启动失败: '+e.message);
       } finally {
+        try {
+          var _rr = risk.roundEnd({});
+          if (_rr) log('['+a.name+'] 风控观测: 最高 ' + _rr.maxLevel + ' | 扫描 ' + _rr.scanned + ' 投递 ' + _rr.applied + ' | 时长 ' + _rr.duration_sec + 's');
+        } catch (e) {}
         if (runner && runner._loginFailed) {
           // 2026-10-05: 登录态失效时保留浏览器窗口 —— 否则窗口一关, 人根本无从下手扫码/过验证
           _keepOpenPorts.push(port);
