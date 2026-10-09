@@ -36,6 +36,14 @@ var cases = [
   ['因涉嫌违规，账号已封禁', 'L4', 'account_restricted'],
   // 反向: 正常内容不得误判为 L4（职位描述里出现"限制"二字很常见）
   ['岗位要求：年龄限制 35 岁以下，学历限制本科', 'L0', null],
+  // ★ 2026-10-09 实录: 猎聘临时锁页（原词典一个词都没撞上 → 漏报成 L0）
+  ['账号行为异常', 'L4', 'account_restricted'],
+  ['您的账号存在异常访问行为，为了保障您的账号安全，已暂时禁止访问！', 'L4', 'temp_lock'],
+  ['解锁剩余时间', 'L4', 'temp_lock'],
+  // 反向: 职位描述里的"异常"极其常见, 不得误判为 L4
+  ['岗位职责：负责异常订单处理与异常数据排查', 'L0', null],
+  ['要求具备较强的异常处理能力和应急响应经验', 'L0', null],
+  ['网络异常，请稍后重试', 'L1', null],
 ];
 cases.forEach(function (c) {
   var r = levels.classify(c[0], 'https://www.liepin.com/zhaopin/');
@@ -48,6 +56,14 @@ ok(cases.length + ' 条平台文案分级全部正确');
 assert(levels.classify('', 'https://www.zhipin.com/web/captcha?x=1').level === 'L2', 'URL 命中 captcha 应为 L2');
 assert(levels.classify('', 'https://passport.liepin.com/login').level === 'L0', '普通登录页不应误判为风控');
 ok('URL 信号分级正确, 普通登录页不误判');
+
+// ★ 2026-10-09 实录: 猎聘临时锁页 URL（safe.liepin.com/v/intercept/blankpage?euuid=…）
+var lockUrl = 'https://safe.liepin.com/v/intercept/blankpage?euuid=aa0188a34a03cf89f5d24438228ff1e4&backurl=https://www.liepin.com/zhaopin/&miniBackUrl=';
+var lockR = levels.classify('', lockUrl);
+assert(lockR.level === 'L4', '临时锁页 URL 应为 L4, 实际 ' + lockR.level);
+assert(lockR.hits.indexOf('intercept_url') >= 0, '应命中 intercept_url, 实际 ' + JSON.stringify(lockR.hits));
+assert(levels.classify('', 'https://static.a.com/interceptor.js').level === 'L0', 'interceptor.js 不得误判');
+ok('临时锁页 URL → L4（intercept_url）');
 
 // 多信号并存取最高级
 var mix = levels.classify('操作过于频繁，请完成安全验证', 'https://a/verify');
