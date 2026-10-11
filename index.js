@@ -7,6 +7,9 @@ const notifier = require('./notifier');
 const APP_CONFIG = require('./config/defaults');
 const fs = require('fs');
 
+// 风控策略 RULE-1: 当日停投（日预算 + 平台拦截）—— 只做"降低风险"的动作
+var daystop = require('./risk/daystop');
+
 // 看板采集安全包装: 采集失败绝不阻断投递主流程 (旁路设计)
 function safeRecord(evt) {
   try { jobBoard.record(evt); } catch (e) { /* 静默忽略采集错误 */ }
@@ -228,6 +231,24 @@ class Runner {
   record(evt) {
     safeRecord(evt);
     try { if (this.risk) this.risk.tally(evt); } catch (e) {}
+    // ── RULE-1 触发 A: 当日投递量计量, 达预算即停投（2026-10-09）────────────
+    // 只做"单向降低风险"的动作; 出 bug 最多少投, 不会多投
+    try {
+      if (evt && evt.event_type === 'applied') {
+        var _ds = daystop.bumpApplied(this.acct.id, 1, this.acct);
+        if (_ds && _ds.justStopped) {
+          this.running = false;                       // 立刻中断本轮卡片循环(第585行条件)
+          log('');
+          log('[' + this.acct.name + '] ⛔ 今日投递达预算 ' + _ds.applied + '/' + _ds.budget +
+              '，当天停投（避免累计风控分）');
+          this._alert('daystop-' + this.acct.id,
+            '⛔ 当天停投 — ' + this.acct.name + ' (' + this.acct.id + ')\n' +
+            '原因: 当日投递达预算 ' + _ds.applied + '/' + _ds.budget + '\n' +
+            '本日不再尝试投递, 明天自动恢复\n' +
+            '时间: ' + new Date().toLocaleString('zh-CN'));
+        }
+      }
+    } catch (e) {}
   }
 
   /** 保存当前运行状态（断点续传）*/
@@ -620,6 +641,11 @@ class Runner {
           process.stdout.write('\u274c'); kwStats.fail++;
           log(''); log('['+this.acct.name+'] ⏸ '+r.reason+'，冻结此账号');
           this._frozen = true;
+          // ── RULE-1 触发 B: 平台侧拦截 → 当天停投（不等预算）──────────────
+          var _dsP = daystop.stop(this.acct.id, 'platform_pause: ' + r.reason, this.acct);
+          if (_dsP && _dsP.justStopped) {
+            log('[' + this.acct.name + '] ⛔ 平台侧拦截 → 当天停投（避免累计风控分）');
+          }
           if (APP_CONFIG.notify && APP_CONFIG.notify.alertOnFreeze) {
             this._alert('freeze-' + this.acct.id,
               '⏸ 账号冻结 — ' + this.acct.name + ' (' + this.acct.id + ')\n原因: ' + r.reason +
@@ -953,7 +979,14 @@ async function main() {
   var targetId = accountFilter >= 0 && process.argv[accountFilter + 1] ? process.argv[accountFilter + 1] : null;
 
   const accounts = loadAccounts().filter(function(a) {
-    return a.enabled && (!targetId || a.id === targetId);
+    if (!(a.enabled && (!targetId || a.id === targetId))) return false;
+    // ── RULE-1: 当天已停投的账号, 连浏览器都不开 ─────────────────────
+    if (daystop.isStopped(a.id)) {
+      var _st = daystop.getState(a.id);
+      log('[' + a.name + '] ⛔ 当天已停投（' + ((_st && _st.stopReason) || '?') + '），本轮跳过');
+      return false;
+    }
+    return true;
   });
   if (!accounts.length) { log(targetId ? '未找到账号: '+targetId : '无可用账号'); return; }
 
