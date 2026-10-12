@@ -88,3 +88,30 @@
 | 4 | 验证「撞墙即停」上线后，stall 看门狗杀重启的死循环是否消失（round_start/end 是否恢复成对） |
 
 > 待办：rounds.jsonl 里 start/end 长期不成对（10-06 16/11、10-09 24/12、10-11 12/6）——大量轮次被 stall 看门狗杀掉、round_end 未落盘。这既是数据缺口，也是"撞墙导致无进度被杀"的现场证据。
+
+---
+
+## 本轮实证结论（10-13 凌晨，三项一起做）
+
+### ① 反编译「单位时间操作量」阈值 → 假说被数据推翻
+- boss 扫描 17~21 张/分、投 120 个/轮，几乎全程 L0；liepin 扫描 0~10 张/分（多数为 0），却从第一轮（10-05 09:09 `scan=0`）就弹 L2。
+- **liepin 更慢反而更被盯 → 触发不是操作量/频率，是账号级持续标记**（持久 `euuid`），且随时间从 L2（验证码）升级到 L4（锁号，10-11 起）。
+- 结论：调频率/调操作量救不了 liepin 这两个账号，符合「换池子」思路。但"初始为什么被标记"缺数据（日志 10-05 才起，那时已标记）。
+
+### ② 摸清反爬厂商（被动探测）
+| 平台 | 反爬栈 |
+|---|---|
+| boss直聘 | 极验 **GeeTest** 滑块（body 含 `geetest`）+ 自研 JS 签名 `__zp_stoken__`；`server-info: boss-alb`（阿里云 SLB） |
+| 猎聘 | **阿里云 WAF**（`acw_tc` cookie）+ **腾讯云验证码**（CSP 引用 `captcha.gtimg.com` / `captcha.myqcloud.com`） |
+
+> 纠正：之前口误「liepin 是 GeeTest、boss 是签名」，实际相反——boss 用 GeeTest，liepin 用腾讯云验证码 + 阿里云 WAF。
+
+### ③ 去指纹（代码已落地）
+- 删除 `--disable-blink-features=AutomationControlled`（已失效且自曝横幅）。
+- `connect()` 注入 CDP `Page.addScriptToEvaluateOnNewDocument` 覆盖 `navigator.webdriver`。
+- 注：这只对**新账号/未被标记的会话**有用，救不了已标记的 liepin 账号。
+
+### 由此得出的下一步（方向调整）
+- **liepin 两个账号已"毒"（账号级持续标记）→ 主方向改为「换池子」**：换账号/换 euuid，而不是调频率。
+- boss 正常（L0，受 150 沟通上限约束）→ 维持，只做「上限即停」。
+- 去指纹保留（对未来的新账号有利）。

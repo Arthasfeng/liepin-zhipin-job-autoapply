@@ -37,7 +37,6 @@ class ChromeEngine {
         '--user-data-dir=' + me.dataDir,
         '--remote-debugging-port=' + me.port,
         '--no-first-run', '--no-default-browser-check',
-        '--disable-blink-features=AutomationControlled',
         '--disable-session-crashed-bubble',
         '--disable-features=SessionRestore',
         '--window-size=1280,800',
@@ -60,7 +59,7 @@ class ChromeEngine {
         var r = await fetch('http://127.0.0.1:' + this.port + '/json', { signal: ctl.signal });
         var ts = await r.json();
         var p = ts.find(function (t2) { return t2.type === 'page'; });
-        if (p && p.webSocketDebuggerUrl) { clearTimeout(t); return await this._connectWS(p.webSocketDebuggerUrl); }
+        if (p && p.webSocketDebuggerUrl) { clearTimeout(t); var eng = await this._connectWS(p.webSocketDebuggerUrl); await this._installStealth(); return eng; }
       } catch (e) {
         if (i === 0 || i % 5 === 4) this._log('connect 第' + (i + 1) + '次未就绪: ' + (e && e.message));
       } finally {
@@ -69,6 +68,15 @@ class ChromeEngine {
       await this.sleep(500);
     }
     throw new Error('cannot find page on port ' + this.port);
+  }
+
+  /** 隐藏自动化指纹: 覆盖 navigator.webdriver (替代已失效的 --disable-blink-features=AutomationControlled) */
+  async _installStealth() {
+    try {
+      var src = "Object.defineProperty(navigator,'webdriver',{get:function(){return undefined;}});";
+      await this.cmd('Page.enable', {}, 5000);
+      await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: src }, 5000);
+    } catch (e) { this._log('installStealth 失败(忽略): ' + (e && e.message)); }
   }
 
   _connectWS(url) {
