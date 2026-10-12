@@ -201,7 +201,7 @@ class BossFlow {
       var dialogResult = await this.handleDialog();
       if (dialogResult === 'limit') {
         this.stats.fail_dialog++;
-        return { status:'paused', reason:'每日沟通上限(已达120次)' };
+        return { status:'paused', reason:'每日沟通上限(已达150次)' };
       }
       if (!dialogResult) { this.stats.fail_dialog++; return { status:'fail', reason:'对话框未处理' }; }
 

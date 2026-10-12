@@ -201,6 +201,9 @@ class Runner {
     this._modeIndex = 0;
     this._frozen = false;
     this._scrollFailCount = 0;
+    // 2026-10-11: 撞验证码/被拦截 → 立即停止本轮撞墙, 保留窗口等人工
+    this._riskBlocked = false;
+    this._riskLevel = '';
 
     // 断点续传
     var saved = loadRunState(acct.id);
@@ -580,8 +583,9 @@ class Runner {
       // 检测当前可见卡片（不滚动）
       var statuses = await this.flow.getCardStatuses();
       var totalCards = statuses.length;
-      // 风控识别（影子）: 每轮读一次, 只记录
-      await this._riskProbe();
+      // 风控识别: 撞验证码/被拦截 → 立即停止本轮撞墙
+      var _sig = await this._riskProbe();
+      if (this._stopForRisk(_sig)) { break; }
       var hasWork = false;
 
       // 处理可见的卡片
@@ -630,8 +634,8 @@ class Runner {
           }
           if (APP_CONFIG.notify && APP_CONFIG.notify.alertOnFreeze) {
             this._alert('freeze-' + this.acct.id,
-              '⏸ 账号冻结 — ' + this.acct.name + ' (' + this.acct.id + ')\n原因: ' + r.reason +
-              '\n时间: ' + new Date().toLocaleString('zh-CN'));
+              this.acct.name + ' 当日已达 150 次沟通上限，按平台规则处理定时任务跳过，明日继续\n'
+              + '（' + this.acct.id + ' | ' + new Date().toLocaleString('zh-CN') + '）');
           }
           this._saveState({ stats: kwStats, paused: true, reason: r.reason });
           break;
@@ -784,6 +788,27 @@ class Runner {
     } catch (e) { return null; }
   }
 
+  /** 撞验证码/被拦截 → 立即停止本轮撞墙(不继续翻页/点击), 保留窗口等人工, 当天停投 */
+  _stopForRisk(sig) {
+    if (this._riskBlocked) return false;
+    var lv = sig && sig.level;
+    if (!lv || lv === 'L0' || lv === 'L1') return false;
+    this._riskBlocked = true;
+    this._riskLevel = lv;
+    var tag = (sig.hits && sig.hits.join(',')) || lv;
+    this.running = false;   // 立即中断本轮 while 循环, 不再撞墙
+    log('');
+    log('[' + this.acct.name + '] ⛔ 检测到 ' + lv + '（' + tag + '）→ 停止本轮撞墙，等待人工');
+    this._alert('risk-block-' + this.acct.id,
+      '⛔ 需人工处理 — ' + this.acct.name + ' (' + this.acct.id + ')\n'
+      + '风控等级: ' + lv + '（' + tag + '）\n'
+      + '时间: ' + new Date().toLocaleString('zh-CN') + '\n'
+      + '处理: 在 Mac Mini 打开该账号 Chrome 窗口, 人工输入验证码/解锁后, 明日恢复投递');
+    var _ds = daystop.stop(this.acct.id, 'risk_block_' + lv + ':' + tag, this.acct);
+    if (_ds && _ds.justStopped) log('[' + this.acct.name + '] ⛔ 当天停投（等人工解锁, 明日自动恢复）');
+    return true;
+  }
+
   async _runPages(greeting) {
     var page = 1;
     var lastPageReached = false;
@@ -799,8 +824,9 @@ class Runner {
       await this.flow.scrollToLoad();
       var statuses = await this.flow.getCardStatuses();
       var n = statuses.length;
-      // 风控识别（影子）: 每页读一次, 只记录
-      await this._riskProbe();
+      // 风控识别: 撞验证码/被拦截 → 立即停止本轮撞墙
+      var _sig = await this._riskProbe();
+      if (this._stopForRisk(_sig)) { break; }
       if (n === 0) {
         log('['+this.acct.name+'] 无卡片，切换关键词');
         lastPageReached = true; break;
@@ -1022,11 +1048,16 @@ async function main() {
           var _rr = rk.roundEnd({});
           if (_rr) log('['+a.name+'] 风控观测: 最高 ' + _rr.maxLevel + ' | 扫描 ' + _rr.scanned + ' 投递 ' + _rr.applied + ' | 时长 ' + _rr.duration_sec + 's');
         } catch (e) {}
-        if (runner && runner._loginFailed) {
-          // 2026-10-05: 登录态失效时保留浏览器窗口 —— 否则窗口一关, 人根本无从下手扫码/过验证
+        if (runner && (runner._loginFailed || runner._riskBlocked)) {
+          // 登录失效 / 撞风控拦截 时保留浏览器窗口 —— 否则窗口一关, 人无从下手扫码/过验证码/解锁
           _keepOpenPorts.push(port);
-          log('['+a.name+'] ⏸ 保留浏览器窗口待人工登录 (端口 '+port+' | profile: '+a.profileDir+')');
-          log('['+a.name+']   操作指引: 在该窗口完成扫码/验证码登录, 下个周期自动恢复投递');
+          if (runner._riskBlocked) {
+            log('['+a.name+'] ⏸ 保留浏览器窗口待人工处理风控 (端口 '+port+' | profile: '+a.profileDir+')');
+            log('['+a.name+']   操作指引: 在该窗口输入验证码/解锁, 明日自动恢复投递');
+          } else {
+            log('['+a.name+'] ⏸ 保留浏览器窗口待人工登录 (端口 '+port+' | profile: '+a.profileDir+')');
+            log('['+a.name+']   操作指引: 在该窗口完成扫码/验证码登录, 下个周期自动恢复投递');
+          }
         } else {
           eng.kill();   // 关闭 Chrome 窗口，避免泄漏
         }
