@@ -231,24 +231,6 @@ class Runner {
   record(evt) {
     safeRecord(evt);
     try { if (this.risk) this.risk.tally(evt); } catch (e) {}
-    // ── RULE-1 触发 A: 当日投递量计量, 达预算即停投（2026-10-09）────────────
-    // 只做"单向降低风险"的动作; 出 bug 最多少投, 不会多投
-    try {
-      if (evt && evt.event_type === 'applied') {
-        var _ds = daystop.bumpApplied(this.acct.id, 1, this.acct);
-        if (_ds && _ds.justStopped) {
-          this.running = false;                       // 立刻中断本轮卡片循环(第585行条件)
-          log('');
-          log('[' + this.acct.name + '] ⛔ 今日投递达预算 ' + _ds.applied + '/' + _ds.budget +
-              '，当天停投（避免累计风控分）');
-          this._alert('daystop-' + this.acct.id,
-            '⛔ 当天停投 — ' + this.acct.name + ' (' + this.acct.id + ')\n' +
-            '原因: 当日投递达预算 ' + _ds.applied + '/' + _ds.budget + '\n' +
-            '本日不再尝试投递, 明天自动恢复\n' +
-            '时间: ' + new Date().toLocaleString('zh-CN'));
-        }
-      }
-    } catch (e) {}
   }
 
   /** 保存当前运行状态（断点续传）*/
