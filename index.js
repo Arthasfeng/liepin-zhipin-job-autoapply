@@ -9,6 +9,7 @@ const fs = require('fs');
 
 // 风控策略 RULE-1: 当日停投（日预算 + 平台拦截）—— 只做"降低风险"的动作
 var daystop = require('./risk/daystop');
+var cycle = require('./risk/cycle');
 
 // 看板采集安全包装: 采集失败绝不阻断投递主流程 (旁路设计)
 function safeRecord(evt) {
@@ -618,6 +619,7 @@ class Runner {
 
         if (r.status === 'success') {
           process.stdout.write('\u2705'); kwStats.success++;
+          cycle.applied(this.acct.id);
           this._resetClocks();
           this._saveState({ stats: kwStats });
           saveDailyStats(this.acct, kwStats.success + kwStats.fail + kwStats.skip, kwStats.success, kwStats.fail, kwStats.skip);
@@ -625,6 +627,7 @@ class Runner {
           process.stdout.write('\u23ed'); kwStats.skip++; this.risk.skip();
         } else if (r.status === 'paused') {
           process.stdout.write('\u274c'); kwStats.fail++;
+          cycle.blocked(this.acct.id);
           log(''); log('['+this.acct.name+'] ⏸ '+r.reason+'，冻结此账号');
           this._frozen = true;
           // ── RULE-1 触发 B: 平台侧拦截 → 当天停投（不等预算）──────────────
@@ -796,9 +799,11 @@ class Runner {
     this._riskBlocked = true;
     this._riskLevel = lv;
     var tag = (sig.hits && sig.hits.join(',')) || lv;
-    this.running = false;   // 立即中断本轮 while 循环, 不再撞墙
+    var _cyc = cycle.blocked(this.acct.id);
+    var _cycN = (_cyc && _cyc.cycle_applied) || 0;
+    this.running = false;
     log('');
-    log('[' + this.acct.name + '] ⛔ 检测到 ' + lv + '（' + tag + '）→ 停止本轮撞墙，等待人工');
+    log('[' + this.acct.name + '] ⛔ 检测到 ' + lv + '（' + tag + '）→ 停止本轮撞墙，等待人工 | 本解锁周期累计投递 ' + _cycN + ' 个');
     this._alert('risk-block-' + this.acct.id,
       '⛔ 需人工处理 — ' + this.acct.name + ' (' + this.acct.id + ')\n'
       + '风控等级: ' + lv + '（' + tag + '）\n'
@@ -863,6 +868,7 @@ class Runner {
         if (r.status === 'success') {
           process.stdout.write('\u2705');
           kwStats.success++;
+          cycle.applied(this.acct.id);
           this._saveState({ stats: kwStats, page: page });
         } else if (r.status === 'partial') {
           process.stdout.write('\u26a0\ufe0f');

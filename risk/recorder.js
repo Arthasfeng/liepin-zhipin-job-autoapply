@@ -20,6 +20,7 @@
  *   这样"从正常到弹验证码"的转变点就有了现场 —— 频率 + 节奏(固定=机器人/随机=真人)。
  */
 const { LEVELS, ORDER, maxLevel } = require('./levels');
+const cycle = require('./cycle');
 
 // 并发安全（2026-10-05 review 修复）: 每账号一个实例（create 工厂）。
 // index.js 用 Promise.all 并行跑多账号, 旧实现的模块级单例 _cur 会被并发覆盖——
@@ -109,6 +110,7 @@ function signal(sig, extra) {
   if (sig.level === 'L0') return;                       // 正常页不产生事件, 避免噪声
   _cur.signals['level:' + sig.level] = (_cur.signals['level:' + sig.level] || 0) + 1;
   var snap = _snapshotOps();                            // 弹信号前的操作节奏快照
+  var _cyc = cycle.get(_cur.account);                   // 解锁周期累计投递数
   emit({
     event_type: 'risk_signal',
     status: sig.level,
@@ -124,6 +126,8 @@ function signal(sig, extra) {
     // 反编译阈值核心字段: 弹信号前 1min/5min 的操作密度 + 最近 20 个操作间隔(ms)
     ops_60s: snap.ops_60s, ops_300s: snap.ops_300s, apply_300s: snap.apply_300s,
     intervals_ms: JSON.stringify(snap.intervals_ms),
+    cycle_applied: (_cyc && _cyc.cycle_applied) || 0,
+    cycle_started_at: (_cyc && _cyc.cycle_started_at) || '',
   });
   try { trace('[risk] 识别到 ' + sig.level + ' (' + (sig.hits || []).join(',') + ') ' + (sig.url || '')); } catch (e) {}
 }
