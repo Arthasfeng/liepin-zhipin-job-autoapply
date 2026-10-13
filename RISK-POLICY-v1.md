@@ -122,3 +122,11 @@
 - `risk_signal` 新增：`ops_60s`（信号前 1 分钟操作数）、`ops_300s`（前 5 分钟操作数）、`apply_300s`（前 5 分钟投递数）、`intervals_ms`（最近 20 个操作间隔，JSON 数组）。
 - `risk_round_end` 新增：`total_ops`（本轮操作总数 = 卡片处理 + 翻页）。
 - 节奏信号 = 间隔分布：机器人固定间隔 vs 真人随机间隔，是"像不像真人"的核心判据。
+
+### 部署情况（2026-10-13 完成）
+- **采集端**：`risk/cycle.js`（解锁周期累计投递 + 历史归档）、`index.js` 埋点（投递成功 `cycle.applied` / 被定性 `cycle.blocked`）、`recorder.js` signal 带 `cycle_applied` 字段。→ 已推 Mac Mini（`62eff50`）。
+- **服务端**：`server.js` storeRiskEvent 白名单加 `ops_60s/ops_300s/apply_300s/intervals_ms/cycle_applied/cycle_started_at/total_ops`。→ 已 patch + 重启。
+- **分析**：`analyze-risk.js`（每天跑，反编译解锁周期投递数/操作密度/速率对比，发现规律发企微）。
+- **通知**：企微群机器人 webhook → NAS `~/.wecom-webhook`（已测返回 200）。
+- **定时**：NAS `/etc/crontab` 每天 0 点跑 `analyze-risk.js`（注意：群晖 DSM 重建 crontab 可能覆盖，持久方案 = DSM 界面建任务计划）。
+- **验证**：08:00 轮次「不撞墙」已生效（liepin scan=0/39，不再扫 263 张）；cycle/ops 字段待下一轮（需人工解锁后投递）开始积累。
