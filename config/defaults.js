@@ -19,7 +19,11 @@ const DEFAULTS = {
 
   // 防风控
   antiFraud: {
-    minCardGap: 2000,
+    minCardGap: 2000,            // 卡间间隔下界
+    maxCardGap: 7000,            // 卡间间隔上界 (随机 min~max, 打乱机器节奏)
+    longPauseChance: 0.12,       // 概率触发一次长停顿 (拟人: 像停下来看职位)
+    longPauseMin: 8000,
+    longPauseMax: 20000,
     consecutiveSlowdown: 3,      // 连续失败3次后降速
     slowedDelay: 6000,
     pauseThreshold: 10,          // 连续失败10次后暂停

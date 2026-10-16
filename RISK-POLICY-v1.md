@@ -130,3 +130,28 @@
 - **通知**：企微群机器人 webhook → NAS `~/.wecom-webhook`（已测返回 200）。
 - **定时**：NAS `/etc/crontab` 每天 0 点跑 `analyze-risk.js`（注意：群晖 DSM 重建 crontab 可能覆盖，持久方案 = DSM 界面建任务计划）。
 - **验证**：08:00 轮次「不撞墙」已生效（liepin scan=0/39，不再扫 263 张）；cycle/ops 字段待下一轮（需人工解锁后投递）开始积累。
+
+---
+
+## 闭环自学习 + 拟人化节奏（2026-10-16）
+
+### 规律发现（首次有量化证据）
+猎聘验证码触发 = **操作节奏的机器规律性**，不是投递数量：
+- 触发点实测：ops_300s 26-55 次；操作间隔**中位 2602ms，80-85% 落在 ±400ms 内**（高度规律）。
+- 根因：`defaults.js` `minCardGap=2000`（固定 2s）+ 处理时间 ≈ 2.6s/操作 → 机器节奏。
+- 平台差异：**猎聘=节奏触发**（与投递量无关，投 0/2/7 都触发）；**Boss=数量触发**（cycle_applied=120 才拦）。
+
+### 改动 1：拟人化节奏（客户端）
+- `config/defaults.js` `antiFraud` 新增 `maxCardGap/longPauseChance/longPauseMin/longPauseMax`。
+- `index.js` 新增 `cardGap(af)`：随机 min~max + 小概率长停顿；两处 `sleep(af.minCardGap)` → `sleep(cardGap(af))`。
+
+### 改动 2：闭环自学习（服务端下发实验 → 客户端拉取 → 上报打标签 → 每晚分析 → 部署新测试点）
+- **服务端**：`GET /api/experiment`（无需认证下发）+ `storeRiskEvent` 白名单加 `experiment_id`；`data/experiment.json` 存当前实验。
+- **客户端**：`risk/experiment.js`（启动拉取 + 缓存 + `applyTo` 覆盖 antiFraud，失败回退默认）；`recorder.js` emit 带 `experiment_id`。
+- **分析/自动实验**：`analyze-risk.js` 增强 —— 按 `experiment_id` 分组算触发率；节奏档位 T1(快)~T5(慢)，≥3 轮判定：触发率≥50% 升档 / ≤20% 降档 / 否则维持 → 写 experiment.json（带 prev/reason）。
+- **闭环**：服务端每晚 0 点 → 部署次日「测试点」→ 客户端次日拉取生效 → 数据回流 → 再分析。
+
+### 部署（2026-10-16）
+- NAS：`server.js`（就地 patch）+ `analyze-risk.js` + `data/experiment.json`（T1 基线），重启（新 PID 8415）。
+- Mac Mini：`index.js` / `config/defaults.js` / `risk/experiment.js` / `risk/recorder.js`。
+- 首次实验 `exp-T1-2026-10-16`（gap 2000-7000ms，长停顿 12%）。

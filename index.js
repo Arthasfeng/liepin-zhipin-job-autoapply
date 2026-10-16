@@ -6,6 +6,7 @@ const jobBoard = require('./jobboard-collector');
 const notifier = require('./notifier');
 const APP_CONFIG = require('./config/defaults');
 const fs = require('fs');
+const experiment = require('./risk/experiment');
 
 // 风控策略 RULE-1: 当日停投（日预算 + 平台拦截）—— 只做"降低风险"的动作
 var daystop = require('./risk/daystop');
@@ -96,6 +97,22 @@ function sweepStaleChrome(profileDir, port) {
   return killed;
 }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// 拟人化卡间间隔: 随机 min~max, 小概率追加长停顿
+// 目的: 打乱"固定节奏"机器特征 (猎聘风控识别 ~2.6s 规律间隔 → 验证码)
+// 参数可由服务端实验下发覆盖 (minCardGap/maxCardGap/longPauseChance/...)
+function cardGap(af) {
+  af = af || {};
+  var lo = af.minCardGap || 2000;
+  var hi = af.maxCardGap || lo * 3;
+  if (hi < lo) hi = lo;
+  var g = lo + Math.random() * (hi - lo);
+  if (Math.random() < (af.longPauseChance || 0)) {
+    var lp = af.longPauseMin || 8000, lpm = af.longPauseMax || 20000;
+    g += lp + Math.random() * (lpm - lp);
+  }
+  return Math.round(g);
+}
 
 // 状态报告 — 每个 Runner 定期写入
 var STATUS_FILE = '/tmp/auto-apply-status.json';
@@ -656,7 +673,7 @@ class Runner {
         if (r.reason === '已沟通过') { consecutiveChatted++; }
         else if (r.status === 'success') { consecutiveChatted = 0; }
 
-        await sleep(af.minCardGap);
+        await sleep(cardGap(af));
       }
 
       // 投穿检测: 连续 N 张"已沟通过" → 切推荐流 (2026-09-22 新增)
@@ -894,7 +911,7 @@ class Runner {
         if (r.reason) process.stdout.write('['+r.reason+']');
 
         // 卡间最小间隔
-        await sleep(af.minCardGap);
+        await sleep(cardGap(af));
       }
       console.log('');
       log('⏱ 本页耗时 '+(Math.round((Date.now()-pageStartTime)/1000))+'秒');
@@ -965,6 +982,13 @@ async function main() {
   log('=== node=' + process.version + ' cwd=' + process.cwd() + ' ===');
   log('=== 日志文件: ' + LOG_FILE + ' ===');
   jobBoard.init('job-auto-apply');
+  // 2026-10-16: 拉取服务端下发的"节奏实验"参数 → 覆盖 antiFraud
+  // 闭环自学习: 每晚服务端分析规律 → 部署新测试点 → 客户端次日生效
+  try {
+    await experiment.load();
+    experiment.applyTo(APP_CONFIG.antiFraud);
+    log('[Experiment] 当前实验=' + experiment.currentId() + ' | antiFraud=' + JSON.stringify(APP_CONFIG.antiFraud));
+  } catch (e) { log('[Experiment] 初始化失败(用默认参数): ' + e.message); }
   // 2026-09-22: 企业微信通知初始化 (webhook 留空则静默关闭, 不影响主流程)
   // 凭据优先级: 环境变量 WECOM_WEBHOOK > config/notify.local.json (不提交) > defaults.js
   // 注意: 本项目发布在公开 GitHub 仓库, webhook URL 属凭据, 不要写进 defaults.js

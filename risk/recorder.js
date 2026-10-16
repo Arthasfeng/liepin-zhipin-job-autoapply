@@ -21,6 +21,7 @@
  */
 const { LEVELS, ORDER, maxLevel } = require('./levels');
 const cycle = require('./cycle');
+const experiment = require('./experiment');
 
 // 并发安全（2026-10-05 review 修复）: 每账号一个实例（create 工厂）。
 // index.js 用 Promise.all 并行跑多账号, 旧实现的模块级单例 _cur 会被并发覆盖——
@@ -40,6 +41,7 @@ function emit(evt) {
       platform: 'risk',
       account: (_cur && _cur.account) || '',
       keyword: (_cur && _cur.keyword) || '',
+      experiment_id: experiment.currentId(),   // 服务端按实验分组, 对比不同"节奏"的效果
       ts: new Date().toISOString(),
     }, evt));
   } catch (e) { /* 旁路: 记录失败绝不影响投递 */ }
