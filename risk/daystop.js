@@ -70,7 +70,7 @@ function entry(all, day, accountId, acct) {
   if (!all[day][accountId]) {
     all[day][accountId] = {
       name: (acct && acct.name) || '', platform: (acct && acct.platform) || '',
-      stopped: false, stopReason: '', stopTs: '',
+      stopped: false, stopReason: '', stopTs: '', applied: 0,
     };
   }
   const e = all[day][accountId];
@@ -141,8 +141,28 @@ function reset(accountId, now) {
   } catch (e) { return false; }
 }
 
+/** 今日成功投递 +1（用于「每日投递上限」数量梯度实验） */
+function addApplied(accountId, acct, now) {
+  try {
+    const all = load();
+    const e = entry(all, ymd(now), accountId, acct);
+    e.applied = (Number(e.applied) || 0) + 1;
+    save(all);
+    return e.applied;
+  } catch (err) { return null; }
+}
+
+/** 今日已成功投递数 */
+function getApplied(accountId, now) {
+  try {
+    const all = load();
+    const e = (all[ymd(now)] || {})[accountId];
+    return (e && Number(e.applied)) || 0;
+  } catch (e) { return 0; }
+}
+
 module.exports = {
   mode, active, enforcing, todayKey: ymd,
-  isStopped, getState, stop, prune, reset,
+  isStopped, getState, stop, prune, reset, addApplied, getApplied,
   STATE_FILE,
 };

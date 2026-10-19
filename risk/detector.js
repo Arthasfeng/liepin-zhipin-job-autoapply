@@ -18,12 +18,30 @@ const PROBE = `(function () {
     var overlays = 0, iframes = 0;
     try { overlays = document.querySelectorAll('[class*="captcha" i],[class*="verify" i],[class*="slider" i],[class*="dialog" i],[class*="modal" i]').length; } catch (e) {}
     try { iframes = document.querySelectorAll('iframe').length; } catch (e) {}
+    // 2026-10-20: 验证码浮层/iframe 专项探测
+    // 背景: Boss 极验滑块常在不含"验证码"文字的 iframe 里; 原先只扫 innerText → 漏报。
+    var capSel = '[class*="captcha" i],[id*="captcha" i],[class*="geetest" i],[id*="geetest" i],[class*="yidun" i],[class*="nc_1" i],[class*="verify" i],[class*="slider" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="yidun" i],iframe[src*="challenge" i]';
+    var capVisible = false, capCount = 0, capRect = '';
+    try {
+      var nodes = document.querySelectorAll(capSel);
+      capCount = nodes.length;
+      for (var ci = 0; ci < nodes.length; ci++) {
+        var el = nodes[ci];
+        var rc = el.getBoundingClientRect();
+        var vis = rc.width > 20 && rc.height > 20;
+        if (el.tagName !== 'IFRAME' && el.offsetParent === null) vis = false;
+        if (vis) { capVisible = true; capRect = Math.round(rc.width) + 'x' + Math.round(rc.height); break; }
+      }
+    } catch (e) {}
     return JSON.stringify({
       url: String(location.href || ''),
       title: String(document.title || ''),
       length: t.length,
       overlays: overlays,
       iframes: iframes,
+      capVisible: capVisible,
+      capCount: capCount,
+      capRect: capRect,
       text: t
     });
   } catch (e) { return JSON.stringify({ error: String(e && e.message || e) }); }
@@ -41,11 +59,14 @@ async function detect(engine) {
     else if (raw && typeof raw === 'object') { d = raw; }
     if (!d || d.error) return { level: 'L0', hits: [], ok: false, error: (d && d.error) || 'probe_failed', ts };
     const r = classify(d.text || '', d.url || '');
-    // 覆盖层/iframe 只作为"辅助线索"记录, 不单独升级等级（避免把普通弹窗误判成风控）
+    let level = r.level, hits = (r.hits || []).slice();
+    // 2026-10-20: 可见验证码浮层/iframe → 至少 L2 (Boss 极验常无文字, 仅靠文本会漏报)
+    if (d.capVisible && level === 'L0') { level = 'L2'; hits.push('captcha_visible'); }
     return {
-      level: r.level, hits: r.hits, ok: true,
+      level: level, hits: hits, ok: true,
       url: d.url || '', title: d.title || '', textLength: d.length || 0,
-      overlays: d.overlays || 0, iframes: d.iframes || 0, ts,
+      overlays: d.overlays || 0, iframes: d.iframes || 0,
+      capVisible: !!d.capVisible, capCount: d.capCount || 0, capRect: d.capRect || '', ts,
     };
   } catch (e) {
     return { level: 'L0', hits: [], ok: false, error: String((e && e.message) || e), ts };

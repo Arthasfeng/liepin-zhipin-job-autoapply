@@ -206,7 +206,11 @@ class Runner {
     this.engine = engine;
     // 风控观测实例（每账号一个, 并发隔离 —— 见 risk/recorder.js 顶部注释）
     this.risk = riskRecorder || risk.create({ record: safeRecord, trace: trace });
-    this.config = require('./config/defaults');
+    this.config = Object.assign({}, require('./config/defaults'));
+    // 2026-10-20: 每 Runner 独立 antiFraud 副本 —— 服务端可按账号下发不同实验参数
+    // （数量梯度实验: liepin-a / liepin-b 同一天跑不同"每日投递上限")
+    this.config.antiFraud = Object.assign({}, this.config.antiFraud);
+    try { require('./risk/experiment').applyTo(this.config.antiFraud, acct.id); } catch (e) {}
     this.flow = null;
     this.running = true;
     this._kw = '';
@@ -640,6 +644,15 @@ class Runner {
           this._resetClocks();
           this._saveState({ stats: kwStats });
           saveDailyStats(this.acct, kwStats.success + kwStats.fail + kwStats.skip, kwStats.success, kwStats.fail, kwStats.skip);
+          // 2026-10-20 数量梯度实验: 今日投满上限 → 当天停投(等明日)
+          var _cap = Number(af.dailyApplyCap) || 0;
+          var _n = daystop.addApplied(this.acct.id, this.acct);
+          if (_cap > 0 && _n >= _cap) {
+            log(''); log('[' + this.acct.name + '] ✅ 今日投满 ' + _n + '/' + _cap + ' → 当天停投（数量实验）');
+            daystop.stop(this.acct.id, 'daily_cap: ' + _cap, this.acct);
+            this.running = false;
+            break;
+          }
         } else if (r.status === 'skip') {
           process.stdout.write('\u23ed'); kwStats.skip++; this.risk.skip();
         } else if (r.status === 'paused') {
@@ -887,6 +900,15 @@ class Runner {
           kwStats.success++;
           cycle.applied(this.acct.id);
           this._saveState({ stats: kwStats, page: page });
+          // 2026-10-20 数量梯度实验: 今日投满上限 → 当天停投(等明日)
+          var _cap = Number(af.dailyApplyCap) || 0;
+          var _n = daystop.addApplied(this.acct.id, this.acct);
+          if (_cap > 0 && _n >= _cap) {
+            log(''); log('[' + this.acct.name + '] ✅ 今日投满 ' + _n + '/' + _cap + ' → 当天停投（数量实验）');
+            daystop.stop(this.acct.id, 'daily_cap: ' + _cap, this.acct);
+            this.running = false;
+            break;
+          }
         } else if (r.status === 'partial') {
           process.stdout.write('\u26a0\ufe0f');
           kwStats.partial++;

@@ -25,16 +25,16 @@ const CACHE_FILE = path.join(os.homedir(), 'Library', 'Application Support', 'au
 
 // 允许纳入实验覆盖的参数键（白名单, 避免服务端误传字段污染其它配置）
 const EXPERIMENT_KEYS = ['minCardGap', 'maxCardGap', 'longPauseChance', 'longPauseMin', 'longPauseMax',
-  'slowedDelay', 'consecutiveSlowdown', 'pauseThreshold', 'pauseDuration'];
+  'slowedDelay', 'consecutiveSlowdown', 'pauseThreshold', 'pauseDuration', 'dailyApplyCap'];
 
-let _cur = { id: 'default', params: {}, fetched_at: '', source: 'default' };
+let _cur = { id: 'default', params: {}, perAccount: {}, fetched_at: '', source: 'default' };
 
 /** 读取本地缓存（上次成功拉取的实验） */
 function loadCache() {
   try {
     if (fs.existsSync(CACHE_FILE)) {
       const c = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
-      if (c && c.id) _cur = { id: c.id, params: c.params || {}, fetched_at: c.fetched_at || '', source: 'cache' };
+      if (c && c.id) _cur = { id: c.id, params: c.params || {}, perAccount: c.perAccount || {}, fetched_at: c.fetched_at || '', source: 'cache' };
     }
   } catch (e) {}
 }
@@ -52,7 +52,7 @@ function fetchLatest() {
           try {
             const j = JSON.parse(body);
             if (j && j.id) {
-              _cur = { id: String(j.id), params: j.params || {}, fetched_at: new Date().toISOString(), source: 'server', desc: j.desc || '' };
+              _cur = { id: String(j.id), params: j.params || {}, perAccount: j.perAccount || {}, fetched_at: new Date().toISOString(), source: 'server', desc: j.desc || '' };
               try {
                 fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
                 fs.writeFileSync(CACHE_FILE, JSON.stringify(_cur));
@@ -78,18 +78,28 @@ function load() {
   return fetchLatest();
 }
 
-/** 把实验参数覆盖到目标配置对象（只覆盖白名单键） */
-function applyTo(target) {
+/** 把实验参数覆盖到目标配置对象（只覆盖白名单键）
+ *  accountId 可选: 命中 perAccount[accountId] 时用该账号的专属参数覆盖全局值
+ *  （数量梯度实验: liepin-a 投 4 个 / liepin-b 投 16 个, 同一天并行对照）
+ */
+function applyTo(target, accountId) {
   if (!target) return target;
   const p = _cur.params || {};
   Object.keys(p).forEach((k) => {
     if (EXPERIMENT_KEYS.indexOf(k) >= 0 && p[k] !== undefined && p[k] !== null) target[k] = p[k];
   });
+  const pa = (_cur.perAccount || {})[accountId];
+  if (pa && typeof pa === 'object') {
+    Object.keys(pa).forEach((k) => {
+      if (EXPERIMENT_KEYS.indexOf(k) >= 0 && pa[k] !== undefined && pa[k] !== null) target[k] = pa[k];
+    });
+  }
   return target;
 }
 
 function currentId() { return _cur.id || 'default'; }
 function params() { return _cur.params || {}; }
+function perAccount() { return _cur.perAccount || {}; }
 function current() { return _cur; }
 
-module.exports = { load, fetchLatest, applyTo, currentId, params, current, EXPERIMENT_KEYS };
+module.exports = { load, fetchLatest, applyTo, currentId, params, perAccount, current, EXPERIMENT_KEYS };

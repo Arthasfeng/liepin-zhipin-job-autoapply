@@ -21,6 +21,7 @@ const DEFAULTS = {
   antiFraud: {
     minCardGap: 2000,            // 卡间间隔下界
     maxCardGap: 7000,            // 卡间间隔上界 (随机 min~max, 打乱机器节奏)
+    dailyApplyCap: 0,            // 每日成功投递上限 (数量梯度实验; 0=不限, 投满当天停)
     longPauseChance: 0.12,       // 概率触发一次长停顿 (拟人: 像停下来看职位)
     longPauseMin: 8000,
     longPauseMax: 20000,
