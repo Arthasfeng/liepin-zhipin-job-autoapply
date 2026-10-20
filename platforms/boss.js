@@ -75,14 +75,20 @@ class BossFlow {
         // 1: 正常沟通对话框 → 点"留在此页"
         'var dlg=document.querySelector("div.greet-boss-dialog");'+
         'if(dlg){var btn=dlg.querySelector("a.default-btn.cancel-btn");if(btn){btn.click();return "ok"}}'+
-        // 2: 温馨提示/无法沟通/每日上限 → 点确认按钮
+        // 2: 弹窗分类 —— 2026-10-20 修正
+        //    原先"温馨提示"一律当"150上限" → 验证码弹窗被误记为"已达150次"(Boss验证码长期漏记的根因)
         'var all=document.querySelectorAll("div[class*=dialog],div[class*=modal],div[class*=popup]");'+
         'for(var i=0;i<all.length;i++){'+
         'var t=(all[i].textContent||"");'+
-        'if(t.indexOf("温馨提示")>=0||t.indexOf("无法进行")>=0||t.indexOf("无法沟通")>=0||'+
-        '(t.indexOf("每天")>=0&&t.indexOf("沟通")>=0)||(t.indexOf("今日")>=0&&t.indexOf("沟通")>=0)){'+
-        'var btn=all[i].querySelector("button,a");'+
-        'if(btn&&btn.getBoundingClientRect().width>5){btn.click();return "limit"}}}'+
+        // 2a: 验证码/安全验证/账号异常 → captcha (必须优先, 绝不能当上限)
+        'if(/验证码|安全验证|滑块|人机验证|行为验证|账号异常|存在异常|访问异常|操作异常|认证|实名/.test(t)){'+
+        'var b1=all[i].querySelector("button,a");if(b1&&b1.getBoundingClientRect().width>5){return "captcha"}}'+
+        // 2b: 真正的每日沟通上限
+        'if((t.indexOf("每天")>=0&&t.indexOf("沟通")>=0)||(t.indexOf("今日")>=0&&t.indexOf("沟通")>=0)||t.indexOf("次数已达上限")>=0||t.indexOf("上限")>=0){'+
+        'var b2=all[i].querySelector("button,a");if(b2&&b2.getBoundingClientRect().width>5){b2.click();return "limit"}}'+
+        // 2c: 其它温馨提示/无法沟通 → 关掉, 不算上限
+        'if(t.indexOf("温馨提示")>=0||t.indexOf("无法进行")>=0||t.indexOf("无法沟通")>=0){'+
+        'var b3=all[i].querySelector("button,a");if(b3&&b3.getBoundingClientRect().width>5){b3.click();return "dismiss"}}}'+
         // 3: "不匹配"弹窗 → 点确认/关闭
         'for(var i=0;i<all.length;i++){'+
         'var t=(all[i].textContent||"");'+
@@ -94,6 +100,7 @@ class BossFlow {
       );
       if (info === 'ok') { await this.sleep(500); return 'ok'; }
       if (info === 'limit') { await this.sleep(500); return 'limit'; }
+      if (info === 'captcha') { await this.sleep(300); return 'captcha'; }
       if (info === 'dismiss') { await this.sleep(500); return true; }
       await this.sleep(500);
     }
@@ -199,6 +206,11 @@ class BossFlow {
 
       // 4: 处理对话框→点"留在此页"
       var dialogResult = await this.handleDialog();
+      if (dialogResult === 'captcha') {
+        this.stats.fail_dialog++;
+        // 2026-10-20: 验证码弹窗 ≠ 150上限, 单独上报, 让风控层按 L2 处理
+        return { status:'paused', reason:'CAPTCHA:打招呼弹验证码', captcha:true };
+      }
       if (dialogResult === 'limit') {
         this.stats.fail_dialog++;
         return { status:'paused', reason:'每日沟通上限(已达150次)' };

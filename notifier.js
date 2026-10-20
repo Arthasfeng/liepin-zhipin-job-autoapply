@@ -17,8 +17,21 @@
  */
 const https = require('https');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 
 const PREFIX = '【源圈自动投递】';
+
+// 2026-10-20: 告警内容落盘 —— 原先只发不记, 出事无法回溯"到底发了什么"
+const LOG_DIR = path.join(__dirname, 'logs');
+function _logAlert(kind, text, ok) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    const d = new Date();
+    const f = path.join(LOG_DIR, 'notify-' + d.toISOString().slice(0, 10) + '.log');
+    fs.appendFileSync(f, '[' + d.toISOString() + '] ' + kind + ' sent=' + ok + ' | ' + String(text).replace(/\n/g, ' / ') + '\n');
+  } catch (e) {}
+}
 
 let _webhook = '';
 let _enabled = false;
@@ -90,12 +103,12 @@ function alert(type, text, force) {
     return Promise.resolve(false);
   }
   _lastSent[type] = now;
-  return _post(PREFIX + text);
+  return _post(PREFIX + text).then(function (ok) { _logAlert('alert:' + type, text, ok); return ok; });
 }
 
 /** 普通消息 (无冷却) */
 function notify(text) {
-  return _post(PREFIX + text);
+  return _post(PREFIX + text).then(function (ok) { _logAlert('notify', text, ok); return ok; });
 }
 
 function isEnabled() { return _enabled; }

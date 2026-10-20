@@ -657,6 +657,14 @@ class Runner {
           process.stdout.write('\u23ed'); kwStats.skip++; this.risk.skip();
         } else if (r.status === 'paused') {
           process.stdout.write('\u274c'); kwStats.fail++;
+          // 2026-10-20: 打招呼弹验证码 ≠ 150上限 → 走 L2 风控(停本轮 + 告警"验证码")
+          if (r.captcha) {
+            var _csig = { level: 'L2', hits: ['captcha', 'captcha_dialog'], url: '', title: 'boss_dialog_captcha', ts: new Date().toISOString() };
+            if (this.risk) { try { this.risk.page(); this.risk.signal(_csig, { source: 'boss_dialog' }); } catch (e) {} }
+            log(''); log('[' + this.acct.name + '] ⛔ 打招呼弹【验证码】(不是150上限) → 停本轮等人工');
+            this._stopForRisk(_csig);
+            break;
+          }
           cycle.blocked(this.acct.id);
           log(''); log('['+this.acct.name+'] ⏸ '+r.reason+'，冻结此账号');
           this._frozen = true;
