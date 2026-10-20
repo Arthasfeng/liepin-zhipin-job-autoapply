@@ -669,7 +669,8 @@ class Runner {
           log(''); log('['+this.acct.name+'] ⏸ '+r.reason+'，冻结此账号');
           this._frozen = true;
           // ── RULE-1 触发 B: 平台侧拦截 → 当天停投（不等预算）──────────────
-          var _dsP = daystop.stop(this.acct.id, 'platform_pause: ' + r.reason, this.acct);
+          var _cdmP = (this.config && this.config.antiFraud && Number(this.config.antiFraud.riskCooldownMin)) || 60;
+          var _dsP = daystop.stop(this.acct.id, 'platform_pause: ' + r.reason, this.acct, null, { cooldownMin: _cdmP });
           if (_dsP && _dsP.justStopped) {
             log('[' + this.acct.name + '] ⛔ 平台侧拦截 → 当天停投（避免累计风控分）');
           }
@@ -846,9 +847,10 @@ class Runner {
       '⛔ 需人工处理 — ' + this.acct.name + ' (' + this.acct.id + ')\n'
       + '风控等级: ' + lv + '（' + tag + '）\n'
       + '时间: ' + new Date().toLocaleString('zh-CN') + '\n'
-      + '处理: 在 Mac Mini 打开该账号 Chrome 窗口, 人工输入验证码/解锁后, 明日恢复投递');
-    var _ds = daystop.stop(this.acct.id, 'risk_block_' + lv + ':' + tag, this.acct);
-    if (_ds && _ds.justStopped) log('[' + this.acct.name + '] ⛔ 当天停投（等人工解锁, 明日自动恢复）');
+      + '处理: 在保留的 Chrome 窗口里人工输入验证码解锁, 冷却到期会自动重试');
+    var _cdm = (this.config && this.config.antiFraud && Number(this.config.antiFraud.riskCooldownMin)) || 60;
+    var _ds = daystop.stop(this.acct.id, 'risk_block_' + lv + ':' + tag, this.acct, null, { cooldownMin: _cdm });
+    if (_ds && _ds.justStopped) log('[' + this.acct.name + '] ⏳ 冷却 ' + _cdm + ' 分钟（' + (_ds.stopUntil || '') + ' 到期自动重试）');
     return true;
   }
 
@@ -1051,7 +1053,8 @@ async function main() {
     // ── RULE-1: 当天已停投的账号, 连浏览器都不开 ─────────────────────
     if (daystop.isStopped(a.id)) {
       var _st = daystop.getState(a.id);
-      log('[' + a.name + '] ⛔ 当天已停投（' + ((_st && _st.stopReason) || '?') + '），本轮跳过');
+      var _rm = daystop.remainingMin(a.id);
+      log('[' + a.name + '] ⏳ 冷却中（' + ((_st && _st.stopReason) || '?') + (_rm !== null ? ', 剩 ' + _rm + ' 分钟' : '') + '），本轮跳过');
       return false;
     }
     return true;

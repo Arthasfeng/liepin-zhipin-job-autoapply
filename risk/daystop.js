@@ -70,7 +70,7 @@ function entry(all, day, accountId, acct) {
   if (!all[day][accountId]) {
     all[day][accountId] = {
       name: (acct && acct.name) || '', platform: (acct && acct.platform) || '',
-      stopped: false, stopReason: '', stopTs: '', applied: 0,
+      stopped: false, stopReason: '', stopTs: '', stopUntil: '', applied: 0,
     };
   }
   const e = all[day][accountId];
@@ -80,14 +80,38 @@ function entry(all, day, accountId, acct) {
   return e;
 }
 
-/** 当天该账号是否已停投（启动时用它跳过, 连浏览器都不开） */
+/** 该账号当前是否在停投期（启动时用它跳过, 连浏览器都不开） */
 function isStopped(accountId, now) {
   if (!active() || !enforcing()) return false;
   try {
     const all = load();
     const e = (all[ymd(now)] || {})[accountId];
-    return !!(e && e.stopped);
+    if (!e || !e.stopped) return false;
+    // 冷却制（2026-10-20）: stopUntil 到期即自动放行
+    //   —— 原先是"当天封停", 导致用户上午手动解锁后 11:00/13:30/17:00 三个窗口全被跳过,
+    //      解锁白费, 次日又撞墙, 天天循环 L4。
+    if (e.stopUntil) {
+      const t = Date.parse(e.stopUntil);
+      if (!isNaN(t)) {
+        const cur = (now instanceof Date) ? now.getTime() : (typeof now === 'number' ? now : Date.now());
+        return cur < t;
+      }
+    }
+    return true;   // 无 stopUntil = 老式"当天封停"（如 daily_cap 投满, 应当天为止）
   } catch (e) { return false; }
+}
+
+/** 停投剩余分钟（日志/告警用, 不参与判断） */
+function remainingMin(accountId, now) {
+  try {
+    const all = load();
+    const e = (all[ymd(now)] || {})[accountId];
+    if (!e || !e.stopped || !e.stopUntil) return null;
+    const t = Date.parse(e.stopUntil);
+    if (isNaN(t)) return null;
+    const ms = t - Date.now();
+    return ms > 0 ? Math.ceil(ms / 60000) : 0;
+  } catch (e) { return null; }
 }
 
 /** 查询状态（日志/UI 用, 不参与判断） */
@@ -98,18 +122,29 @@ function getState(accountId, now) {
   } catch (e) { return null; }
 }
 
-/** 平台拦截 → 当天停投（唯一触发） */
-function stop(accountId, reason, acct, now) {
+/**
+ * 平台拦截 → 停投
+ * opts.cooldownMin > 0 → 只停 N 分钟（到期自动重试, 用来吃掉用户的人工解锁）
+ * opts.cooldownMin = 0 → 停到当天结束（daily_cap 投满用这个）
+ */
+function stop(accountId, reason, acct, now, opts) {
   if (!active()) return { stopped: false, reason: 'mode_off' };
   try {
     const all = load();
     const e = entry(all, ymd(now), accountId, acct);
-    if (e.stopped) return { stopped: true, alreadyStopped: true, reason: e.stopReason };
+    const cd = (opts && opts.cooldownMin !== undefined) ? Number(opts.cooldownMin) : Number(process.env.DAYSTOP_COOLDOWN_MIN || 0);
+    const wasStopped = !!e.stopped;
     e.stopped = true;
     e.stopReason = String(reason || 'unspecified');
     e.stopTs = new Date().toISOString();
+    if (cd > 0) {
+      const base = (now instanceof Date ? now.getTime() : Date.now());
+      e.stopUntil = new Date(base + cd * 60000).toISOString();
+    } else {
+      e.stopUntil = '';
+    }
     save(all);
-    return { stopped: true, justStopped: true, reason: e.stopReason };
+    return { stopped: true, justStopped: !wasStopped, alreadyStopped: wasStopped, reason: e.stopReason, stopUntil: e.stopUntil, cooldownMin: cd };
   } catch (err) {
     return { stopped: false, error: String((err && err.message) || err) };
   }
@@ -135,6 +170,7 @@ function reset(accountId, now) {
     if (all[day] && all[day][accountId]) {
       all[day][accountId].stopped = false;
       all[day][accountId].stopReason = 'manual_reset';
+      all[day][accountId].stopUntil = '';
     }
     save(all);
     return true;
@@ -163,6 +199,6 @@ function getApplied(accountId, now) {
 
 module.exports = {
   mode, active, enforcing, todayKey: ymd,
-  isStopped, getState, stop, prune, reset, addApplied, getApplied,
+  isStopped, remainingMin, getState, stop, prune, reset, addApplied, getApplied,
   STATE_FILE,
 };

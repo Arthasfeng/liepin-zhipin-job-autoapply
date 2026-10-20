@@ -22,6 +22,9 @@ const DEFAULTS = {
     minCardGap: 2000,            // 卡间间隔下界
     maxCardGap: 7000,            // 卡间间隔上界 (随机 min~max, 打乱机器节奏)
     dailyApplyCap: 0,            // 每日成功投递上限 (数量梯度实验; 0=不限, 投满当天停)
+    // 撞墙后冷却分钟数（2026-10-20）: >0 = 到期自动重试, 让用户的人工解锁能被下一个窗口吃掉
+    // 0 = 老式"当天封停"。daily_cap 投满仍走当天封停, 不受此项影响。
+    riskCooldownMin: 60,
     longPauseChance: 0.12,       // 概率触发一次长停顿 (拟人: 像停下来看职位)
     longPauseMin: 8000,
     longPauseMax: 20000,
