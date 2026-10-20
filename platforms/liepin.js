@@ -342,17 +342,33 @@ class LiepinFlow {
     }.bind(this), { retries: 5, delay: 800 });
     
     // 2b: 等确认弹窗出现 → 点"确 定"
-    await this.sleep(500);
-    var confirm = await this.withRetry(async function(){
-      return await this.engine.evaluate(
-        '(function(){'+
-        'var w=document.querySelector("div.ant-im-modal-wrap.ant-im-modal-confirm-centered.ant-im-modal-centered");'+
-        'if(!w)return null;'+
-        'var b=w.querySelector("button.ant-im-btn.ant-im-btn-primary");'+
-        'if(!b)return null;'+
-        'b.click();return "ok";})()'
-      );
-    }.bind(this), cfg.clickConfirm);
+        // 2026-10-20 修复: 原 selector 太具体(ant-im-modal-confirm-centered+ant-im-modal-centered),
+        // 猎聘改版后匹配不到 → 确认未点 (fail_confirm 飙高, 投递全挂)。
+        // 新逻辑: ① 精确 selector ② 任意可见弹窗/抽屉里按文本找确认按钮 (跨 iframe/#im-c-entry)
+        await this.sleep(500);
+        var confirmTry = (function(){
+          var roots=[document];
+          var e=document.querySelector('#im-c-entry'); if(e&&e.contentDocument) roots.push(e.contentDocument);
+          document.querySelectorAll('iframe').forEach(function(f){ try{if(f.contentDocument) roots.push(f.contentDocument)}catch(x){} });
+          function find(root){
+            if(!root || !root.querySelectorAll) return null;
+            var w=root.querySelector('div.ant-im-modal-wrap.ant-im-modal-confirm-centered.ant-im-modal-centered');
+            if(w){ var b=w.querySelector('button.ant-im-btn.ant-im-btn-primary'); if(b){b.click(); return 'ok';} }
+            var vis=root.querySelectorAll('div[class*=modal-wrap],div[class*=modal-root],div[class*=dialog],div[class*=Modal]');
+            for(var i=0;i<vis.length;i++){ var m=vis[i]; var r=m.getBoundingClientRect&&m.getBoundingClientRect(); if(!r||(!r.width&&!r.height))continue;
+              var bs=m.querySelectorAll('button,a,span');
+              for(var n=0;n<bs.length;n++){ var t=(bs[n].textContent||'').trim();
+                if(t==='确定'||t==='确认'||t==='立即投递'||t==='确认投递'||t==='投递简历'||t==='确认发送'||t==='确定发送'){ bs[n].click(); return 'ok'; } }
+            }
+            return null;
+          }
+          for(var ri=0;ri<roots.length;ri++){ var rr=find(roots[ri]); if(rr) return rr; }
+          return null;
+        }).toString();
+        var confirm = await this.withRetry(async function(){
+          return await this.engine.evaluate('(' + confirmTry + ')()');
+        }.bind(this), cfg.clickConfirm);
+
     
     if (confirm.err) {
       this.stats.fail_confirm++;
