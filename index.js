@@ -514,11 +514,14 @@ class Runner {
           await this.engine.evaluate('document.title="['+a.name+'] 自动投递 - '+k+'"').catch(function(){});
         }
         await this._runPages(a.greeting);
-        if (this._liepinExhausted && this.running) {
-          log('['+a.name+'] 搜索投穿 -> 切首页瀑布流 (不切词)');
+        // 2026-10-21 用户要求: 不切词, 切首页瀑布流。
+        // 猎聘B搜索页多为"标题不符/已聊", 且 consecutiveSkip 每关键词重置不会累积投穿
+        // → 改为: 跑完当前(首个)关键词搜索后, 只要没被冻结就直接切首页瀑布流并结束本轮(不切词)。
+        if (this.running && !this._frozen) {
+          log('['+a.name+'] 搜索完成 -> 切首页瀑布流投递 (不切词)');
           await this._runLiepinHome(a.greeting);
-          break;   // 不切词: 首页投完即结束本轮
         }
+        break;   // 不切词: 首页投完即结束本轮
       }
       } finally { clearInterval(_lpTimer); }
     }
