@@ -900,6 +900,7 @@ class Runner {
     while (this.running && !this._frozen) {
       var _sig = await this._riskProbe();
       if (this._stopForRisk(_sig)) break;
+      if (await this._liepinCaptchaStuck()) { log('['+this.acct.name+'] ⛔ 已在拦截/验证码页(URL) → 立即停止撞墙'); this._stopForRisk({level:'L4', hits:['intercept_url']}); break; }
       await this.flow.closePopups();
       var n = await this.flow.getCards();
       if (n === 0) {
@@ -980,6 +981,7 @@ class Runner {
     var self = this;
     var af = this.config.antiFraud;
     var consecutiveSkip = 0;              // 连续"已处理过/继续聊"计数 → 投穿检测
+    var pageFail = 0;                     // 连续翻页无进展计数 → 防无限撞墙(实测曾撞到99页)
     var exhaustThreshold = (this.config.limits && this.config.limits.exhaustThreshold) || 15;
     this._liepinExhausted = false;
 
@@ -992,6 +994,7 @@ class Runner {
       // 风控识别: 撞验证码/被拦截 → 立即停止本轮撞墙
       var _sig = await this._riskProbe();
       if (this._stopForRisk(_sig)) { break; }
+      if (await this._liepinCaptchaStuck()) { log('['+this.acct.name+'] ⛔ 已在拦截/验证码页(URL) → 立即停止撞墙'); this._stopForRisk({level:'L4', hits:['intercept_url']}); break; }
       if (n === 0) {
         log('['+this.acct.name+'] 无卡片，切换关键词');
         lastPageReached = true; break;
@@ -1098,35 +1101,34 @@ class Runner {
       await this.flow.scrollToLoad();
       var pg = await this.flow.getPageInfo();
       log('['+this.acct.name+'] 分页: '+pg.curPage+'/'+pg.totalPages);
-      
-      // 即使检测到只有1页，也尝试翻下一页（可能检测不准）
-      if (pg.curPage >= pg.totalPages && pg.totalPages <= 1) {
-        log('['+this.acct.name+'] 检测到1页，尝试翻到第2页');
-        var tryNext = await this.flow.goToPage(2);
-        if (tryNext) {
-          page = 2; pageStartTime = Date.now(); continue;
-        }
-        // 也尝试点"下一页"按钮
-        var nextBtn = await this.flow.engine.evaluate(
-          '(function(){var all=document.querySelectorAll("a,button,[role=button]");'+
-          'for(var i=0;i<all.length;i++){var t=(all[i].textContent||"").trim();'+
-          'if(t.indexOf("下一页")>=0||t.indexOf(">")>=0){all[i].click();return true}}return false})()'
-        );
-        if (nextBtn) { await sleep(3000); page = 2; pageStartTime = Date.now(); continue; }
-      }
-      
-      if (pg.curPage >= pg.totalPages && pg.totalPages > 1) {
-        log('['+this.acct.name+'] 已到最后一页');
+
+      // ★ 绝对页码上限(猎聘搜索一般≤数页; 实测曾无限硬撞到99页)
+      if (page >= 10) { log('['+this.acct.name+'] 已翻到第'+page+'页(达上限) → 停止翻页'); lastPageReached = true; break; }
+      // ★ 只有1页/已到末页 → 结束, 绝不硬撞不存在的下一页
+      if (!pg || Number(pg.totalPages) <= 1 || Number(pg.curPage) >= Number(pg.totalPages)) {
+        log('['+this.acct.name+'] 已到最后一页(共'+((pg && pg.totalPages) || 1)+'页) → 停止翻页');
         lastPageReached = true; break;
       }
+
       var next = page + 1;
       log('['+this.acct.name+'] 翻到第'+next+'页');
-      var ok = await this.flow.goToPage(next);
-      if (ok) { page = next; pageStartTime = Date.now(); continue; }
-      log('['+this.acct.name+'] 翻页失败，尝试URL导航');
-      await this.engine.navigate(this._searchUrl(this._kw) + '&curPage=' + next);
-      await this.engine.evaluate('document.title="['+this.acct.name+'] 自动投递 - '+this._kw+' 第'+next+'页"').catch(function(){});
-      await sleep(2000);
+      var okNext = await this.flow.goToPage(next);
+      if (!okNext) {
+        log('['+this.acct.name+'] 翻页失败，尝试URL导航(仅一次)');
+        await this.engine.navigate(this._searchUrl(this._kw) + '&curPage=' + next);
+        await this.engine.evaluate('document.title="['+this.acct.name+'] 自动投递 - '+this._kw+' 第'+next+'页"').catch(function(){});
+        await sleep(2000);
+      }
+      // ★ 验证真的翻页成功: 页码必须前进到 next; 连续2次无进展 → 停止(防撞墙)
+      var pg2 = await this.flow.getPageInfo();
+      if (!pg2 || Number(pg2.curPage) !== next) {
+        pageFail++;
+        log('['+this.acct.name+'] 翻页无进展(仍在第'+((pg2 && pg2.curPage) || '?')+'页/目标'+next+') 第'+pageFail+'/2 次');
+        if (pageFail >= 2) { log('['+this.acct.name+'] 连续2次翻页无进展 → 停止翻页(避免撞墙)'); lastPageReached = true; break; }
+        await sleep(1500);
+      } else {
+        pageFail = 0;
+      }
       page = next;
       pageStartTime = Date.now();
     }
