@@ -1,4 +1,6 @@
 const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
 const HumanMouse = require('./human-mouse');
 
 // 单次 CDP 调用超时（毫秒）。超过即 reject，让上层循环重新拿回控制权。
@@ -34,7 +36,7 @@ class ChromeEngine {
     var me = this;
     if (userDataDir) this.dataDir = userDataDir;
     return new Promise(function (resolve) {
-      me.proc = spawn(me.path, [
+      var args = [
         '--user-data-dir=' + me.dataDir,
         '--remote-debugging-port=' + me.port,
         '--remote-allow-origins=http://127.0.0.1:' + me.port,
@@ -47,7 +49,29 @@ class ChromeEngine {
         '--disable-renderer-backgrounding',
         '--disable-background-timer-throttling',
         '--window-size=1280,800',
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      ];
+      // ===== NetLog 落盘 (2026-10-22): 记录每次 HTTP 交互(URL/状态码/时序) 供风控反编译 =====
+      // 默认开启; AUTO_APPLY_NETLOG=0 关闭; AUTO_APPLY_NETLOG_MODE=Default|IncludeSensitive|Everything
+      try {
+        if ((process.env.AUTO_APPLY_NETLOG || '1') !== '0') {
+          var nlDir = path.join(__dirname, '..', 'logs', 'netlog');
+          fs.mkdirSync(nlDir, { recursive: true });
+          try {
+            var olds = fs.readdirSync(nlDir).filter(function (f) { return /\.netlog$/.test(f); })
+              .map(function (f) { return { f: f, t: fs.statSync(path.join(nlDir, f)).mtimeMs }; })
+              .sort(function (a, b) { return b.t - a.t; });
+            olds.slice(12).forEach(function (o) { try { fs.unlinkSync(path.join(nlDir, o.f)); } catch (e) {} });
+          } catch (e) {}
+          var label = String(me.dataDir).split('/').filter(Boolean).pop().replace(/[^a-zA-Z0-9_.-]/g, '') || ('port' + me.port);
+          var nlTs = new Date().toISOString().replace(/[:.]/g, '-');
+          var nlPath = path.join(nlDir, 'netlog-' + label + '-' + nlTs + '.netlog');
+          var nlMode = process.env.AUTO_APPLY_NETLOG_MODE || 'Default';
+          args.push('--log-net-log=' + nlPath);
+          args.push('--net-log-capture-mode=' + nlMode);
+          me._log('NetLog 已启用: ' + nlPath + ' (mode=' + nlMode + ')');
+        }
+      } catch (e) { me._log('NetLog 启用失败(忽略): ' + (e && e.message)); }
+      me.proc = spawn(me.path, args, { stdio: ['ignore', 'pipe', 'pipe'] });
       var ok = false;
       var h = function (d) { if (!ok && d.toString().indexOf('DevTools') >= 0) { ok = true; resolve(); } };
       me.proc.stdout.on('data', h);
