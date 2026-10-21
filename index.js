@@ -884,6 +884,7 @@ class Runner {
     await this.engine.evaluate('document.title="['+this.acct.name+'] 自动投递 - 首页瀑布流"').catch(function(){});
     var af = this.config.antiFraud;
     var consecutiveSkip = 0;
+    var cursor = 0;   // 单调游标: 只处理新滚动加载的卡, 不重复 hover 已投卡
     var exhaustThreshold = (this.config.limits && this.config.limits.exhaustThreshold) || 50;
     var scrollFail = 0;
     var hs = { success: 0, skip: 0, fail: 0 };
@@ -897,7 +898,7 @@ class Runner {
         if (scrollFail >= 5) { log('['+this.acct.name+'] 首页无卡片, 结束'); break; }
         await this.flow.scrollToLoad(); await sleep(3000); continue;
       }
-      for (var i = 0; i < n && this.running; i++) {
+      for (var i = cursor; i < n && this.running; i++) {
         bumpProgress('首页处理卡片 ' + (i+1) + '/' + n);
         var r = await this.flow.applyOne(i, greeting);
         if (r) {
@@ -946,6 +947,7 @@ class Runner {
           this.running = false; break;
         }
       }
+      if (cursor < n) cursor = n;   // 已处理到当前末尾, 下次只处理滚动新增
       console.log('');
       if (!this.running) break;
       var before = n;
