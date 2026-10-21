@@ -884,6 +884,12 @@ class Runner {
     log('['+this.acct.name+'] 切换到首页瀑布流 (c.liepin.com)');
     await this.engine.navigate('https://c.liepin.com/');
     await this.engine.sleep(3000);
+    // 等首页卡片加载齐全: 瀑布流首屏慢, 3s 时 getCards 可能只有几张, 会投2个就滚不动
+    for (var _w = 0; _w < 12; _w++) {
+      var _cc = await this.flow.getCards();
+      if (_cc >= 20) break;
+      await sleep(1500);
+    }
     await this.engine.evaluate('document.title="['+this.acct.name+'] 自动投递 - 首页瀑布流"').catch(function(){});
     var af = this.config.antiFraud;
     var consecutiveSkip = 0;
