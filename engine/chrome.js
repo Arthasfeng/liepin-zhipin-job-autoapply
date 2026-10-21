@@ -1,4 +1,5 @@
 const { spawn } = require('child_process');
+const HumanMouse = require('./human-mouse');
 
 // 单次 CDP 调用超时（毫秒）。超过即 reject，让上层循环重新拿回控制权。
 // 2026-10-03 事故加固：原实现 cmd() 永不超时，一次 WS 回复丢失 = 整个账号永久挂起，
@@ -36,9 +37,15 @@ class ChromeEngine {
       me.proc = spawn(me.path, [
         '--user-data-dir=' + me.dataDir,
         '--remote-debugging-port=' + me.port,
+        '--remote-allow-origins=http://127.0.0.1:' + me.port,
         '--no-first-run', '--no-default-browser-check',
         '--disable-session-crashed-bubble',
-        '--disable-features=SessionRestore',
+        '--disable-features=SessionRestore,CalculateNativeWinOcclusion',
+        // 关键: 窗口被遮挡/最小化/显示器休眠时, 页面 document.hidden=true,
+        // 合成鼠标事件不做命中测试 -> 点击"报成功"但页面无反应。这三个 flag 关掉遮挡后台化。
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-background-timer-throttling',
         '--window-size=1280,800',
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
       var ok = false;
@@ -59,7 +66,7 @@ class ChromeEngine {
         var r = await fetch('http://127.0.0.1:' + this.port + '/json', { signal: ctl.signal });
         var ts = await r.json();
         var p = ts.find(function (t2) { return t2.type === 'page'; });
-        if (p && p.webSocketDebuggerUrl) { clearTimeout(t); var eng = await this._connectWS(p.webSocketDebuggerUrl); await this._installStealth(); return eng; }
+        if (p && p.webSocketDebuggerUrl) { clearTimeout(t); var eng = await this._connectWS(p.webSocketDebuggerUrl); await this._installStealth(); await this._ensureVisible(); return eng; }
       } catch (e) {
         if (i === 0 || i % 5 === 4) this._log('connect 第' + (i + 1) + '次未就绪: ' + (e && e.message));
       } finally {
@@ -68,6 +75,20 @@ class ChromeEngine {
       await this.sleep(500);
     }
     throw new Error('cannot find page on port ' + this.port);
+  }
+
+  /** 强制页面可见/前台 (2026-10-21): 后台(hidden)窗口的输入注入被限流到 ~5s/次, 且点击不命中。
+   *  连接后调用 → document.visibilityState=visible, 取消最小化, 聚焦。实测 mouseMoved 5009ms→1ms。 */
+  async _ensureVisible() {
+    try { await this.cmd('Page.enable', {}, 5000); } catch (e) {}
+    try { await this.cmd('Page.bringToFront', {}, 5000); } catch (e) {}
+    try { await this.cmd('Page.setWebLifecycleState', { state: 'active' }, 5000); } catch (e) {}
+    try { await this.cmd('Emulation.setFocusEmulationEnabled', { enabled: true }, 5000); } catch (e) {}
+    try {
+      var w = await this.cmd('Browser.getWindowForTarget', {}, 5000);
+      var wid = w && w.result && w.result.windowId;
+      if (wid) await this.cmd('Browser.setWindowBounds', { windowId: wid, bounds: { windowState: 'normal' } }, 5000);
+    } catch (e) {}
   }
 
   /** 隐藏自动化指纹: 覆盖 navigator.webdriver (替代已失效的 --disable-blink-features=AutomationControlled) */
@@ -173,6 +194,29 @@ class ChromeEngine {
     await this.cmd('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x, y: y, button: 'left', clickCount: 1 });
   }
 
+  // ===== 拟人鼠标 (2026-10-21): 从当前光标位置走贝塞尔路径, 真 mousePressed/Released (isTrusted=true) =====
+  /** 平滑移动到 (x,y), 触发真实 mouseover/mouseenter/mousemove (isTrusted=true) */
+  async humanMoveTo(x, y, opts) {
+    if (!this._mouse) this._mouse = { x: 300 + Math.random() * 400, y: 250 + Math.random() * 300 };
+    await HumanMouse.humanMove(this.cmd.bind(this), this._mouse, { x: x, y: y }, opts || { width: 60 });
+    this._mouse = { x: x, y: y };
+  }
+
+  /** 拟人悬停: 移动过去 + 短暂停顿等待 hover 动效 */
+  async humanHover(x, y) {
+    await this.humanMoveTo(x, y, { width: 80 });
+    await this.sleep(120 + Math.random() * 160);
+  }
+
+  /** 拟人点击: 先贝塞尔移动到 (x,y), 停顿, 再真实按下/抬起 (事件 isTrusted=true, 不是 element.click()) */
+  async humanClickAt(x, y) {
+    await this.humanMoveTo(x, y, { width: 60 });
+    await this.sleep(70 + Math.random() * 90);
+    await this.cmd('Input.dispatchMouseEvent', { type: 'mousePressed', x: x, y: y, button: 'left', clickCount: 1 });
+    await this.sleep(50 + Math.random() * 60);
+    await this.cmd('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x, y: y, button: 'left', clickCount: 1 });
+  }
+
   async rect(sel) {
     return this.evaluate('(function(){var e=document.querySelector("' + sel + '");if(!e)return null;var r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2,w:r.width,h:r.height}})()');
   }
@@ -181,6 +225,14 @@ class ChromeEngine {
 
   kill() {
     this.dead = true;
+    // 复用模式（AUTO_APPLY_REUSE_CHROME=1）: 窗口是用户手动登录/解锁的, 绝不许杀
+    // —— 只断开 WS, 按端口杀 Chrome 的步骤全部跳过
+    if (this.proc) { try { this.proc.kill('SIGKILL'); } catch (e) {} this.proc = null; }
+    if (this._reused) {
+      if (this.ws) { try { this.ws.close(); } catch (e) {} this.ws = null; }
+      this._log('复用模式: 保留窗口, 不按端口杀 Chrome (port=' + this.port + ')');
+      return;
+    }
     // 1. 先关闭 WebSocket（会让挂起调用立即失败）
     if (this.ws) { try { this.ws.close(); } catch (e) {} this.ws = null; }
     // 2. 尝试通过 Node child_process kill

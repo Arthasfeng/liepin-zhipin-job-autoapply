@@ -172,6 +172,8 @@ class LiepinFlow {
 
   /** hover卡片 — WorkBuddy 容器选择器 + JS/JS/JS 双通道 */
   async hoverCard(index) {
+    // 先清掉广告浮层 (否则真实鼠标点不到卡片, hover 不触发按钮)
+    try { await this.engine.evaluate('(function(){var n=0;document.querySelectorAll(\'[class*="adslot"]\').forEach(function(el){var s=getComputedStyle(el);if((s.position==="fixed"||s.position==="absolute")&&el.offsetWidth>100){el.style.display="none";n++;}});return n})()'); } catch(e){}
     var result = await this.engine.evaluate(`(function(){
       var pos = ${index};
       // 策略A: 直接用容器选择器（WorkBuddy 已验证）
@@ -179,10 +181,8 @@ class LiepinFlow {
       if (pos < cards.length) {
         var card = cards[pos];
         card.scrollIntoView({behavior:'instant',block:'center'});
-        card.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true,cancelable:true,view:window}));
-        card.dispatchEvent(new MouseEvent('mouseover',{bubbles:true,cancelable:true,view:window}));
         var rr = card.getBoundingClientRect();
-        return JSON.stringify({x:Math.round(rr.right-30), y:Math.round(rr.top+rr.height/2), ok:true, w:Math.round(rr.width)});
+        return JSON.stringify({x:Math.round(rr.left+rr.width/2), y:Math.round(rr.top+rr.height/2), ok:true, w:Math.round(rr.width)});
       }
       // 策略B: 用 a[data-nick] + 上溯父级（原方案）
       var L = document.querySelectorAll('a[data-nick="job-detail-job-info"]');
@@ -195,32 +195,22 @@ class LiepinFlow {
         if (rr.width > 300) break;
         card = card.parentElement;
       }
-      card.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true,cancelable:true,view:window}));
-      card.dispatchEvent(new MouseEvent('mouseover',{bubbles:true,cancelable:true,view:window}));
       var rr = card.getBoundingClientRect();
-      return JSON.stringify({x:Math.round(rr.right-30), y:Math.round(rr.top+rr.height/2), ok:true, href:link.href});
+      return JSON.stringify({x:Math.round(rr.left+rr.width/2), y:Math.round(rr.top+rr.height/2), ok:true, href:link.href});
     })()`);
     if (!result) return false;
     var r = JSON.parse(result);
     if (r.err) return { err: true, total: r.total };
+    await this.engine.humanHover(r.x, r.y);
     this._lastCardPos = {x:r.x, y:r.y};
     return r;
   }
 
   /** 点击聊一聊 — 恢复成功参数（CDP mouseMoved 5步 + 800ms等待 + 轮询） */
   async clickChat() {
-    var px = this._lastCardPos.x;
-    var py = this._lastCardPos.y;
-    // 5步 mouseMoved（仅此，不用 mouseClick）
-    for (var s = 1; s <= 5; s++) {
-      await this.engine.mouseMove(Math.round(px * s / 5), Math.round(py * s / 5));
-      await this.engine.sleep(20);
-    }
-    await this.engine.mouseMove(px, py);
-    // 400ms 等 CSS 过渡动画（从800ms缩短）
-    await this.engine.sleep(400);
-    // 轮询查聊一聊按钮 — 6次×200ms=1.2s（从10次×250ms缩短）
-    for (var w = 0; w < 6; w++) {
+    // 卡片已由 hoverCard 真实悬停(真 mouseover), 按钮应已出现; 直接轮询按钮坐标+文字
+    // 轮询查聊一聊按钮 — 8次×250ms
+    for (var w = 0; w < 8; w++) {
       var btn = await this.engine.evaluate(
         '(function(){'+
         // 策略A: .chat-btn-box 容器
@@ -237,14 +227,11 @@ class LiepinFlow {
         // 从按钮返回数据中直接取 text（不再额外 evaluate）
         var btnText = bp.text || '';
         if (btnText === '继续聊') return 'skip';  // 已沟通过，跳过
-        if (!bp.x || !bp.y) {
-          // .chat-btn-box 路径没有坐标 → 搜索所有 button
-          await this.engine.evaluate(
-            '(function(){var btns=document.querySelectorAll("button");for(var i=0;i<btns.length;i++){var t=(btns[i].textContent||"").trim();if(t=="聊一聊"||t=="立即沟通"){btns[i].click();return true;}}return false})()'
-          );
+        if (bp.x && bp.y) {
+          // 真鼠标: 从当前位置贝塞尔移到按钮 + 真实按下/抬起 (isTrusted=true, 非 element.click())
+          await this.engine.humanClickAt(bp.x, bp.y);
         } else {
-          await this.engine.mouseMove(bp.x, bp.y);
-          await this.engine.sleep(200);
+          // 兜底: 无坐标时才用 DOM click (尽力而为)
           await this.engine.evaluate(
             '(function(){var btns=document.querySelectorAll("button");for(var i=0;i<btns.length;i++){var t=(btns[i].textContent||"").trim();if(t=="聊一聊"||t=="立即沟通"){btns[i].click();return true;}}return false})()'
           );
