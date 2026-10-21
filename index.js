@@ -13,6 +13,12 @@ var daystop = require('./risk/daystop');
 var cycle = require('./risk/cycle');
 
 // 看板采集安全包装: 采集失败绝不阻断投递主流程 (旁路设计)
+// ★固定端口映射(2026-10-21 修复端口串号): 端口必须绑定账号, 不能用数组下标 9222+i。
+//   原因: 账号子集变化(BossA满150被剔除)时下标漂移 → 复用模式连到别的账号的窗口(错站)
+//   → 假"登录态失效"、企微误告警、看起来像被平台登出。
+var _FIXED_PORT_MAP = { 'liepin-a': 9222, 'boss-a': 9223, 'liepin-b': 9224, 'boss-b': 9225 };
+function accountPort(a, i) { return _FIXED_PORT_MAP[a.id] || (9222 + i); }
+
 function safeRecord(evt) {
   try { jobBoard.record(evt); } catch (e) { /* 静默忽略采集错误 */ }
   // 投递成功额外记一次进度（每张卡的"处理完"由调用方 bumpProgress, 见 _runPages/_runBossPages）
@@ -508,6 +514,11 @@ class Runner {
           await this.engine.evaluate('document.title="['+a.name+'] 自动投递 - '+k+'"').catch(function(){});
         }
         await this._runPages(a.greeting);
+        if (this._liepinExhausted && this.running) {
+          log('['+a.name+'] 搜索投穿 -> 切首页瀑布流 (不切词)');
+          await this._runLiepinHome(a.greeting);
+          break;   // 不切词: 首页投完即结束本轮
+        }
       }
       } finally { clearInterval(_lpTimer); }
     }
@@ -854,6 +865,101 @@ class Runner {
     return true;
   }
 
+  /** _liepinCaptchaStuck — 检测是否被踢到 safe.liepin.com 验证码/拦截页 */
+  async _liepinCaptchaStuck() {
+    try {
+      var u = await this.engine.evaluate('location.href');
+      return /safe\.liepin\.com|captchaPage|\/v\/intercept\//i.test(String(u));
+    } catch (e) { return false; }
+  }
+
+  /** _runLiepinHome — 首页瀑布流投递（搜索投穿后切 c.liepin.com 推荐流）
+   *  复用 applyOne（hover→聊一聊→发简历→确认→关抽屉）；滚动加载更多卡片。
+   *  连续 N 张已处理/继续聊 → 判定首页也投穿 → 结束本轮。
+   */
+  async _runLiepinHome(greeting) {
+    log('['+this.acct.name+'] 切换到首页瀑布流 (c.liepin.com)');
+    await this.engine.navigate('https://c.liepin.com/');
+    await this.engine.sleep(3000);
+    await this.engine.evaluate('document.title="['+this.acct.name+'] 自动投递 - 首页瀑布流"').catch(function(){});
+    var af = this.config.antiFraud;
+    var consecutiveSkip = 0;
+    var exhaustThreshold = (this.config.limits && this.config.limits.exhaustThreshold) || 50;
+    var scrollFail = 0;
+    var hs = { success: 0, skip: 0, fail: 0 };
+    while (this.running && !this._frozen) {
+      var _sig = await this._riskProbe();
+      if (this._stopForRisk(_sig)) break;
+      await this.flow.closePopups();
+      var n = await this.flow.getCards();
+      if (n === 0) {
+        scrollFail++;
+        if (scrollFail >= 5) { log('['+this.acct.name+'] 首页无卡片, 结束'); break; }
+        await this.flow.scrollToLoad(); await sleep(3000); continue;
+      }
+      for (var i = 0; i < n && this.running; i++) {
+        bumpProgress('首页处理卡片 ' + (i+1) + '/' + n);
+        var r = await this.flow.applyOne(i, greeting);
+        if (r) {
+          this.record({
+            account: this.acct.name || '', platform: 'liepin', keyword: '首页推荐',
+            event_type: r.status === 'success' ? 'applied' : 'scanned',
+            job_title: (r.info && r.info.title) || '', company: (r.info && r.info.company) || '',
+            city: (r.info && r.info.area) || '', salary: (r.info && r.info.salary) || '',
+            status: r.status || '', reason: r.reason || '',
+          });
+        }
+        if (r.status === 'success') {
+          process.stdout.write('[ok]'); hs.success++; consecutiveSkip = 0;
+          cycle.applied(this.acct.id);
+          this._saveState({ stats: hs });
+          var _cap = Number(af.dailyApplyCap) || 0;
+          var _n = daystop.addApplied(this.acct.id, this.acct);
+          if (_cap > 0 && _n >= _cap) {
+            log(''); log('['+this.acct.name+'] 今日投满 '+_n+'/'+_cap+' -> 当天停投');
+            daystop.stop(this.acct.id, 'daily_cap: '+_cap, this.acct);
+            this.running = false; break;
+          }
+        } else if (r.status === 'skip') {
+          process.stdout.write('[-]'); hs.skip++;
+          if (r.reason === '继续聊' || r.reason === '已处理过') consecutiveSkip++;
+        } else {
+          process.stdout.write('[x]'); hs.fail++;
+        }
+        // 验证码/拦截页即时检测: 被踢到 safe.liepin.com -> 立刻停, 不撞墙
+        if (r.status !== 'success' && await this._liepinCaptchaStuck()) {
+          log('');
+          log('['+this.acct.name+'] 触发验证码/拦截页 -> 停本轮等人工解锁');
+          this._alert('captcha-' + this.acct.id,
+            this.acct.name + ' 触发验证码 -> 请到 bot 的 Chrome 窗口手动解锁（' + this.acct.id + '）');
+          var _cdH = (this.config && this.config.antiFraud && Number(this.config.antiFraud.riskCooldownMin)) || 60;
+          try { daystop.stop(this.acct.id, 'captcha', this.acct, null, { cooldownMin: _cdH }); } catch (e) {}
+          this.running = false; break;
+        }
+        if (r.reason) process.stdout.write('['+r.reason+']');
+        await sleep(cardGap(af));
+        if (consecutiveSkip >= exhaustThreshold) {
+          log('');
+          log('['+this.acct.name+'] 首页连续 '+consecutiveSkip+' 张已处理 -> 首页也投穿, 本轮结束');
+          this._alert('exhaust-all-' + this.acct.id,
+            '职位池彻底投穿 - ' + this.acct.name + ' (' + this.acct.id + ')\n搜索 + 首页瀑布流均已投穿\n本轮结束, 等下周期');
+          this.running = false; break;
+        }
+      }
+      console.log('');
+      if (!this.running) break;
+      var before = n;
+      await this.flow.scrollToLoad();
+      var after = await this.flow.getCards();
+      if (after <= before) {
+        scrollFail++;
+        if (scrollFail >= 10) { log('['+this.acct.name+'] 首页滚动10次无新卡, 到底结束'); break; }
+        await sleep(3000);
+      } else { scrollFail = 0; }
+    }
+    log('['+this.acct.name+'] 首页瀑布流结束: 投 '+hs.success+' | 跳过 '+hs.skip+' | 失败 '+hs.fail);
+  }
+
   async _runPages(greeting) {
     var page = 1;
     var lastPageReached = false;
@@ -862,6 +968,9 @@ class Runner {
     var kwStats = { success:0, fail:0, skip:0, partial:0 };
     var self = this;
     var af = this.config.antiFraud;
+    var consecutiveSkip = 0;              // 连续"已处理过/继续聊"计数 → 投穿检测
+    var exhaustThreshold = (this.config.limits && this.config.limits.exhaustThreshold) || 15;
+    this._liepinExhausted = false;
 
     while (this.running && !lastPageReached) {
       log('['+this.acct.name+'] 第'+page+'页 | '+this._kw);
@@ -883,6 +992,7 @@ class Runner {
         bumpProgress('猎聘处理卡片 ' + (i+1) + '/' + n);
         // 快速跳过
         if (statuses[i] === 'skip' || statuses[i] === 'skip_title') {
+          if (statuses[i] === 'skip') consecutiveSkip++;
           process.stdout.write('\u23ed');
           kwStats.skip++; this.risk.skip();
           continue;
@@ -908,6 +1018,7 @@ class Runner {
         if (r.status === 'success') {
           process.stdout.write('\u2705');
           kwStats.success++;
+          consecutiveSkip = 0;
           cycle.applied(this.acct.id);
           this._saveState({ stats: kwStats, page: page });
           // 2026-10-20 数量梯度实验: 今日投满上限 → 当天停投(等明日)
@@ -923,6 +1034,7 @@ class Runner {
           process.stdout.write('\u26a0\ufe0f');
           kwStats.partial++;
         } else if (r.status === 'skip') {
+          if (r.reason === '继续聊' || r.reason === '已处理过') consecutiveSkip++;
           process.stdout.write('\u23ed');
           kwStats.skip++; this.risk.skip();
         } else {
@@ -942,8 +1054,26 @@ class Runner {
         }
         if (r.reason) process.stdout.write('['+r.reason+']');
 
+        // 验证码/拦截页即时检测: 被踢到 safe.liepin.com -> 立刻停, 不撞墙
+        if (r.status !== 'success' && await this._liepinCaptchaStuck()) {
+          log('');
+          log('['+this.acct.name+'] 触发验证码/拦截页 -> 停本轮等人工解锁');
+          this._alert('captcha-' + this.acct.id,
+            this.acct.name + ' 触发验证码 -> 请到 bot 的 Chrome 窗口手动解锁（' + this.acct.id + '）');
+          var _cdLp = (this.config && this.config.antiFraud && Number(this.config.antiFraud.riskCooldownMin)) || 60;
+          try { daystop.stop(this.acct.id, 'captcha', this.acct, null, { cooldownMin: _cdLp }); } catch (e) {}
+          this.running = false; break;
+        }
+
         // 卡间最小间隔
         await sleep(cardGap(af));
+      }
+      // 投穿检测: 连续已处理/继续聊 -> 切首页瀑布流 (不切词)
+      if (consecutiveSkip >= exhaustThreshold) {
+        log('['+this.acct.name+'] 连续 '+consecutiveSkip+' 张已处理/继续聊 -> 判定投穿, 切首页瀑布流');
+        this._liepinExhausted = true;
+        lastPageReached = true;
+        break;
       }
       console.log('');
       log('⏱ 本页耗时 '+(Math.round((Date.now()-pageStartTime)/1000))+'秒');
@@ -1076,16 +1206,53 @@ async function main() {
         log('['+a.name+'] 已有运行实例，跳过');
         return;
       }
-      var port = 9222 + i;
+      var port = accountPort(a, i);
       // profile 统一走持久目录（不再放 /tmp，见 persistentProfileDir 注释）
       a.profileDir = persistentProfileDir(a.profileDir || CHROME_CONFIG.userDataDir, a.id);
       var eng = new ChromeEngine({remoteDebugPort: port, chromePath: CHROME_CONFIG.path, logger: trace});
       _allEngines.push(eng);
-      // 启动前扫清残留: 端口占用 + profile 陈旧锁（2026-10-03 加固）
-      try {
-        var swept = sweepStaleChrome(a.profileDir || CHROME_CONFIG.userDataDir, port);
-        if (swept.length) log('['+a.name+'] 清理残留 Chrome (port:' + port + '): ' + swept.join(','));
-      } catch(e) {}
+      // ★复用活窗口(2026-10-20 默认行为): 端口已有活 Chrome → 直接 connect, 不杀不spawn。
+      //   解决"托盘/重跑→sweep杀窗→登录态丢失"死循环。用户手动登录/解锁的窗口不再被误杀。
+      //   控制: AUTO_APPLY_REUSE_CHROME = auto(默认,活窗口就复用) | 1(强制复用,等同auto) | 0(强制杀窗重开)
+      var REUSE_MODE = String(process.env.AUTO_APPLY_REUSE_CHROME || 'auto').toLowerCase();
+      var _probeOk = false;
+      if (REUSE_MODE !== '0') {
+        try {
+          var _ab = new AbortController(); var _tm = setTimeout(function(){_ab.abort();}, 3000);
+          var _rf = await fetch('http://127.0.0.1:' + port + '/json/version', { signal: _ab.signal });
+          clearTimeout(_tm); _probeOk = _rf.ok;
+        } catch (e) { _probeOk = false; }
+        if (_probeOk) {
+          // 复用前校验站点: 该端口窗口必须是本账号平台的站, 否则视为端口串号残留 → 不复用(将按本账号profile重开)
+          var _siteOk = true;
+          try {
+            var _listAb = new AbortController(); var _ltm = setTimeout(function(){_listAb.abort();}, 3000);
+            var _list = await fetch('http://127.0.0.1:' + port + '/json/list', { signal: _listAb.signal }).then(function(r){return r.json();});
+            clearTimeout(_ltm);
+            var _urls = (_list || []).map(function(x){return String(x.url || '');}).join(' ');
+            if (_urls.trim()) {
+              var _want = (a.platform === 'boss' ? 'zhipin.com' : 'liepin.com');
+              var _hasLiepin = _urls.indexOf('liepin.com') >= 0;
+              var _hasBoss = _urls.indexOf('zhipin.com') >= 0;
+              var _hasWant = (_urls.indexOf(_want) >= 0);
+              if ((_hasLiepin || _hasBoss) && !_hasWant) _siteOk = false;
+            }
+          } catch (e) { _siteOk = true; }
+          if (_siteOk) {
+            eng._reused = true;
+            log('['+a.name+'] ♻ 复用活窗口: 连接已开 Chrome port ' + port + ' (不杀窗/不spawn)');
+          } else {
+            log('['+a.name+'] ⚠ 端口'+port+'上是别的站点窗口(端口串号残留), 不复用 → 按本账号profile重开');
+          }
+        }
+      }
+      if (!eng._reused) {
+        // 启动前扫清残留: 端口占用 + profile 陈旧锁（2026-10-03 加固）
+        try {
+          var swept = sweepStaleChrome(a.profileDir || CHROME_CONFIG.userDataDir, port);
+          if (swept.length) log('['+a.name+'] 清理残留 Chrome (port:' + port + '): ' + swept.join(','));
+        } catch(e) {}
+      }
       var runner = null;
       // 风控观测: 每账号一个实例（并发隔离）+ 这一轮的节奏/并发现场（同 IP 多账号并发 = 高危变量）
       var rk = risk.create({ record: safeRecord, trace: trace });
@@ -1096,7 +1263,7 @@ async function main() {
         modes: keywords,
       });
       try {
-        await eng.start(a.profileDir);
+        if (!eng._reused) await eng.start(a.profileDir);
         await eng.connect();
         log('['+a.name+'] Chrome 就绪 (port:'+port+')');
         runner = new Runner(a, eng, rk);
@@ -1121,6 +1288,10 @@ async function main() {
             log('['+a.name+'] ⏸ 保留浏览器窗口待人工登录 (端口 '+port+' | profile: '+a.profileDir+')');
             log('['+a.name+']   操作指引: 在该窗口完成扫码/验证码登录, 下个周期自动恢复投递');
           }
+        } else if (eng._reused) {
+          // 复用模式: 窗口是用户手动开的/登录的, 无论正常与否都保留
+          _keepOpenPorts.push(port);
+          log('['+a.name+'] ♻ 复用模式: 保留已开窗口 (端口 '+port+')');
         } else {
           eng.kill();   // 关闭 Chrome 窗口，避免泄漏
         }
@@ -1172,9 +1343,9 @@ async function main() {
     await new Promise(function(r) { setTimeout(r, 60000); });
   }
 
-  // 清理所有账号的 Chrome（端口 9222 起）
+  // 清理所有账号的 Chrome（固定端口, 见 accountPort）
   for (var i = 0; i < accounts.length; i++) {
-    var port = 9222 + i;
+    var port = accountPort(accounts[i], i);
     if (_keepOpenPorts.indexOf(port) >= 0) {
       log('保留端口 ' + port + ' 的浏览器窗口（待人工登录）, 本轮不清理');
       continue;
