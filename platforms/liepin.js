@@ -174,6 +174,8 @@ class LiepinFlow {
   async hoverCard(index) {
     // 先清掉广告浮层 (否则真实鼠标点不到卡片, hover 不触发按钮)
     try { await this.engine.evaluate('(function(){var n=0;document.querySelectorAll(\'[class*="adslot"]\').forEach(function(el){var s=getComputedStyle(el);if((s.position==="fixed"||s.position==="absolute")&&el.offsetWidth>100){el.style.display="none";n++;}});return n})()'); } catch(e){}
+    // 关掉上一张卡残留的聊天抽屉(否则挡住下一张/误判聊天已打开)
+    try { await this.engine.evaluate('(function(){var c=document.querySelector(".ant-im-drawer-close");if(c&&c.getBoundingClientRect().width>0){c.click();return 1}return 0})()'); } catch(e){}
     var result = await this.engine.evaluate(`(function(){
       var pos = ${index};
       // 策略A: 直接用容器选择器（WorkBuddy 已验证）
@@ -181,6 +183,8 @@ class LiepinFlow {
       if (pos < cards.length) {
         var card = cards[pos];
         card.scrollIntoView({behavior:'instant',block:'center'});
+        card.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true,cancelable:true,view:window}));
+        card.dispatchEvent(new MouseEvent('mouseover',{bubbles:true,cancelable:true,view:window}));
         var rr = card.getBoundingClientRect();
         return JSON.stringify({x:Math.round(rr.left+rr.width/2), y:Math.round(rr.top+rr.height/2), ok:true, w:Math.round(rr.width)});
       }
@@ -195,6 +199,8 @@ class LiepinFlow {
         if (rr.width > 300) break;
         card = card.parentElement;
       }
+      card.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true,cancelable:true,view:window}));
+      card.dispatchEvent(new MouseEvent('mouseover',{bubbles:true,cancelable:true,view:window}));
       var rr = card.getBoundingClientRect();
       return JSON.stringify({x:Math.round(rr.left+rr.width/2), y:Math.round(rr.top+rr.height/2), ok:true, href:link.href});
     })()`);
@@ -227,17 +233,18 @@ class LiepinFlow {
         // 从按钮返回数据中直接取 text（不再额外 evaluate）
         var btnText = bp.text || '';
         if (btnText === '继续聊') return 'skip';  // 已沟通过，跳过
-        if (bp.x && bp.y) {
-          // 真鼠标: 从当前位置贝塞尔移到按钮 + 真实按下/抬起 (isTrusted=true, 非 element.click())
-          await this.engine.humanClickAt(bp.x, bp.y);
-        } else {
-          // 兜底: 无坐标时才用 DOM click (尽力而为)
-          await this.engine.evaluate(
-            '(function(){var btns=document.querySelectorAll("button");for(var i=0;i<btns.length;i++){var t=(btns[i].textContent||"").trim();if(t=="聊一聊"||t=="立即沟通"){btns[i].click();return true;}}return false})()'
-          );
+        // 真鼠标移到按钮(留真实轨迹) + JS click(绕开弹层/坐标误差, 与10-16稳定版一致)
+        if (bp.x && bp.y) { await this.engine.humanMoveTo(bp.x, bp.y, { width: 60 }); await this.engine.sleep(100 + Math.random()*120); }
+        await this.engine.evaluate(
+          '(function(){var btns=document.querySelectorAll("button");for(var i=0;i<btns.length;i++){var t=(btns[i].textContent||"").trim();if(t=="聊一聊"||t=="立即沟通"){btns[i].click();return true;}}return false})()'
+        );
+        // 验证抽屉真的打开(出现"发简历")再返回 — 避免"聊天未打开"误判 + 保证发简历就绪
+        for (var k=0;k<12;k++){
+          var opened=await this.engine.evaluate('(function(){var d=document.querySelectorAll("[class*=ant-im-drawer],[class*=ant-im-modal],[role=dialog]").length;var f=[].slice.call(document.querySelectorAll("button,a,span,div")).some(function(x){return (x.textContent||"").trim()==="发简历"&&x.getBoundingClientRect().width>0});return d>0&&f})()');
+          if(opened) return true;
+          await this.engine.sleep(400);
         }
-        await this.engine.sleep(1500);
-        return true;
+        return false;
       }
       await this.engine.sleep(250);
     }
