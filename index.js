@@ -1079,6 +1079,11 @@ class Runner {
         // 卡间最小间隔
         await sleep(cardGap(af));
       }
+      // 2026-10-21: 第1页就 0 投递且全是跳过(继续聊/已处理/标题不符) -> 搜索无产出, 立即切首页(不切词)
+      if (page === 1 && kwStats.success === 0 && kwStats.skip >= 5) {
+        log('['+this.acct.name+'] 搜索第1页 0 投/'+kwStats.skip+' 跳过 -> 判定无产出, 切首页瀑布流');
+        this._liepinExhausted = true; lastPageReached = true; break;
+      }
       // 投穿检测: 连续已处理/继续聊 -> 切首页瀑布流 (不切词)
       if (consecutiveSkip >= exhaustThreshold) {
         log('['+this.acct.name+'] 连续 '+consecutiveSkip+' 张已处理/继续聊 -> 判定投穿, 切首页瀑布流');
