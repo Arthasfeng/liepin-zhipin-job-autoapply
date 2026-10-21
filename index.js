@@ -474,6 +474,7 @@ class Runner {
       this.engine.ws.send(JSON.stringify({ id: id, method: 'Page.navigate', params: { url: this._searchUrl(a.keywords.search[0]) } }));
       for (var w = 0; w < 30; w++) {
         await sleep(2000);
+        if (await this._liepinCaptchaStuck()) { log('['+a.name+'] ⛔ 初始导航后已在拦截/验证码页 → 放弃等待'); break; }
         var ck = await this.engine.evaluate('document.querySelectorAll("'+cardSel+'").length').catch(()=>0);
         if (ck > 0) break;
       }
