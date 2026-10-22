@@ -82,6 +82,7 @@ function getStatusText(acctId) {
 
 /* ====== 定时调度（setTimeout 计算下次 + 唤醒补检）====== */
 var scheduleTimer = null;
+var lastFireKey = '';   // 已触发的窗口键(去重), 跨 scheduleNextRun 重武装保留, 防止同一时间窗重复触发
 
 function loadSchedule() {
   try {
@@ -121,32 +122,35 @@ function scheduleNextRun() {
   clearSchedule();
   var sched = loadSchedule();
   if (!sched.days || !sched.ranges || sched.days.length === 0 || sched.ranges.length === 0) return;
-  var now = new Date();
-  var dayMap = [6,0,1,2,3,4,5];
-  var curDay = dayMap[now.getDay()];
-  var curMin = now.getHours() * 60 + now.getMinutes();
-  for (var d = 0; d < 7; d++) {
-    var checkDay = (curDay + d) % 7;
-    if (sched.days.indexOf(checkDay) < 0) continue;
+  // 2026-10-22 根治: 用短轮询(30s)替代"一次性 setTimeout 排到下一窗口"。
+  // 之前用长 setTimeout(可能数小时), macOS 休眠后该 timer 漂移/失效, 唤醒后整条调度链就断了(实测今天 0 次触发)。
+  // 轮询每 30s 检查一次"当前是否在窗口内且未在跑", 每个时间窗只触发一次(lastFireKey 去重)。
+  scheduleTimer = setInterval(function() {
+    if (isRunning) return;
+    var now = new Date();
+    var dayMap = [6, 0, 1, 2, 3, 4, 5];
+    var today = dayMap[now.getDay()];
+    if (sched.days.indexOf(today) < 0) { lastFireKey = ''; return; }
+    var curMin = now.getHours() * 60 + now.getMinutes();
     for (var i = 0; i < sched.ranges.length; i++) {
       var sp = sched.ranges[i].start.split(':');
-      var startMin = parseInt(sp[0]) * 60 + parseInt(sp[1]);
-      if (d === 0 && startMin <= curMin) continue;
-      var target = new Date(now);
-      target.setDate(target.getDate() + d);
-      target.setHours(parseInt(sp[0]), parseInt(sp[1]), 0, 0);
-      var delay = target.getTime() - now.getTime();
-      if (delay > 0) {
-        scheduleTimer = setTimeout(function() {
-          console.log('[Tray] 定时触发');
-          if (!isRunning) startAll(true);
-          scheduleNextRun();
-        }, delay);
-        console.log('[Tray] 下次定时: ' + target.toLocaleString());
+      var ep = sched.ranges[i].end.split(':');
+      var sMin = parseInt(sp[0]) * 60 + parseInt(sp[1]);
+      var eMin = parseInt(ep[0]) * 60 + parseInt(ep[1]);
+      if (curMin >= sMin && curMin < eMin) {
+        var key = today + ':' + sMin;
+        if (lastFireKey !== key) {
+          lastFireKey = key;
+          console.log('[Tray] 定时触发(轮询) 窗口=' + sched.ranges[i].start + '-' + sched.ranges[i].end);
+          startAll(true);
+        }
         return;
       }
     }
-  }
+    lastFireKey = '';
+  }, 30000);
+  if (scheduleTimer.unref) scheduleTimer.unref();
+  console.log('[Tray] 调度已改为 30s 轮询(抗 macOS 休眠漂移)');
 }
 
 function clearSchedule() {
