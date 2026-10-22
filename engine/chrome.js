@@ -90,7 +90,7 @@ class ChromeEngine {
         var r = await fetch('http://127.0.0.1:' + this.port + '/json', { signal: ctl.signal });
         var ts = await r.json();
         var p = ts.find(function (t2) { return t2.type === 'page'; });
-        if (p && p.webSocketDebuggerUrl) { clearTimeout(t); var eng = await this._connectWS(p.webSocketDebuggerUrl); await this._installStealth(); await this._ensureVisible(); return eng; }
+        if (p && p.webSocketDebuggerUrl) { clearTimeout(t); var eng = await this._connectWS(p.webSocketDebuggerUrl); await this._installStealth(); await this._ensureVisible(); await this.restoreCookies(); this._startCookieSnap(); return eng; }
       } catch (e) {
         if (i === 0 || i % 5 === 4) this._log('connect 第' + (i + 1) + '次未就绪: ' + (e && e.message));
       } finally {
@@ -246,6 +246,59 @@ class ChromeEngine {
   }
 
   sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  // ===== 登录 cookie 跨重启持久化 (2026-10-22) =====
+  // 根因: 猎聘登录态由一组"会话级(session=true)" cookie 维持(__sessionId/__session_seq/fe_se/fe_nest/user_name/XSRF-TOKEN...),
+  //       主鉴权 lt_auth 虽是持久 cookie, 但缺了会话 cookie 服务端仍判未登录 → Chrome 一重启就"掉登录"。
+  // 修复: 定期快照 liepin cookie 落盘; 每次 connect() 若发现会话 cookie 缺失则从备份恢复(把 session cookie 重设成持久)。
+  _cookieBackupPath() {
+    return path.join(this.dataDir, 'cookies-backup.json');
+  }
+  async snapshotCookies() {
+    try {
+      var r = await this.cmd('Network.getAllCookies', {}, 8000);
+      var cs = (r && r.result && r.result.cookies) || [];
+      var keep = cs.filter(function (c) { return /liepin|lietou/i.test(c.domain || ''); });
+      // 仅当存在主鉴权 cookie(lt_auth) 时才备份, 避免用"已登出"状态覆盖好备份
+      if (!keep.some(function (c) { return c.name === 'lt_auth'; })) { this._log('snapshotCookies: 无 lt_auth(未登录), 不写备份'); return; }
+      fs.writeFileSync(this._cookieBackupPath(), JSON.stringify({ ts: Date.now(), cookies: keep }));
+      this._log('snapshotCookies: 已备份 ' + keep.length + ' 个 liepin cookie');
+    } catch (e) { this._log('snapshotCookies 失败(忽略): ' + (e && e.message)); }
+  }
+  async restoreCookies() {
+    var data;
+    try { data = JSON.parse(fs.readFileSync(this._cookieBackupPath(), 'utf8')); } catch (e) { return; }
+    var cs = (data && data.cookies) || [];
+    if (!cs.length) return;
+    if (Date.now() - (data.ts || 0) > 3 * 24 * 3600 * 1000) { this._log('restoreCookies: 备份超过3天, 跳过'); return; }
+    // 已登录(lt_auth 且 __sessionId 都在)则无需恢复
+    try {
+      var cur = await this.cmd('Network.getAllCookies', {}, 8000);
+      var curc = (cur && cur.result && cur.result.cookies) || [];
+      var hasAuth = curc.some(function (c) { return c.name === 'lt_auth'; });
+      var hasSid = curc.some(function (c) { return c.name === '__sessionId'; });
+      if (hasAuth && hasSid) { this._log('restoreCookies: 会话 cookie 齐全, 无需恢复'); return; }
+    } catch (e) {}
+    var exp = Math.floor(Date.now() / 1000) + 180 * 24 * 3600;
+    var ok = 0, fail = 0;
+    for (var i = 0; i < cs.length; i++) {
+      var c = cs[i];
+      try {
+        var params = { name: c.name, value: c.value, domain: c.domain, path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly, expires: exp, session: false };
+        if (c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None') params.sameSite = c.sameSite;
+        await this.cmd('Network.setCookie', params, 5000);
+        ok++;
+      } catch (e) { fail++; }
+    }
+    this._log('restoreCookies: 恢复 ' + ok + '/' + cs.length + ' 个 (失败 ' + fail + ')');
+  }
+  _startCookieSnap() {
+    var me = this;
+    if (this._snapTimer) return;
+    this._snapTimer = setInterval(function () { me.snapshotCookies(); }, 3 * 60 * 1000);
+    if (this._snapTimer.unref) this._snapTimer.unref();
+    this.snapshotCookies(); // 连接后立即快照一次, 保证备份最新
+  }
 
   kill() {
     this.dead = true;
