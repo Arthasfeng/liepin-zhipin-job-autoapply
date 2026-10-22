@@ -946,6 +946,7 @@ class Runner {
             this.acct.name + ' 触发验证码 -> 请到 bot 的 Chrome 窗口手动解锁（' + this.acct.id + '）');
           var _cdH = (this.config && this.config.antiFraud && Number(this.config.antiFraud.riskCooldownMin)) || 60;
           try { daystop.stop(this.acct.id, 'captcha', this.acct, null, { cooldownMin: _cdH }); } catch (e) {}
+          this._riskBlocked = true;   // 标记风控拦截 → 收尾时保留窗口待人工解锁(否则走 eng.kill 杀窗)
           this.running = false; break;
         }
         if (r.reason) process.stdout.write('['+r.reason+']');
@@ -1077,6 +1078,7 @@ class Runner {
             this.acct.name + ' 触发验证码 -> 请到 bot 的 Chrome 窗口手动解锁（' + this.acct.id + '）');
           var _cdLp = (this.config && this.config.antiFraud && Number(this.config.antiFraud.riskCooldownMin)) || 60;
           try { daystop.stop(this.acct.id, 'captcha', this.acct, null, { cooldownMin: _cdLp }); } catch (e) {}
+          this._riskBlocked = true;   // 标记风控拦截 → 收尾时保留窗口待人工解锁(否则走 eng.kill 杀窗)
           this.running = false; break;
         }
 
