@@ -21,6 +21,8 @@ const INT = /apmplus\.volces|lietou-static.*security|\/api\/|liepin\.com\/api|sa
   sock.addEventListener('open', async () => {
     await send('Network.enable', { maxPostDataSize: 65536 });
     await send('Network.setCacheDisabled', { cacheDisabled: false });
+    const nav = process.argv[4];
+    if (nav) { try { await send('Page.enable', {}); await send('Page.navigate', { url: nav }); console.log('navigate -> ' + nav); } catch (e) { console.log('navigate 失败: ' + e.message); } }
     console.log('Network.enable OK —— 抓包 ' + secs + ' 秒，落盘: ' + outFile);
     setTimeout(() => { console.log('抓包结束，文件: ' + outFile + ' (' + (fs.existsSync(outFile) ? fs.statSync(outFile).size : 0) + ' bytes)'); try { sock.close(); } catch (e) {} process.exit(0); }, secs * 1000);
   });
