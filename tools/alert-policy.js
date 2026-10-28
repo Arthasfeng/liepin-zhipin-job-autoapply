@@ -20,9 +20,16 @@ var crypto = require('crypto');
 
 var ROOT = path.join(__dirname, '..');
 var LOG_DIR = process.env.AUTO_APPLY_LOG_DIR || path.join(ROOT, 'logs');
-var STATE = path.join(LOG_DIR, 'alert-state.json');
-var MARKER = path.join(LOG_DIR, 'intentional-stop.json');
+// 告警状态/标记要放在**可写目录**：打包成 .app 后 asar 是只读的，
+// 写进 ROOT/logs 会静默失败（静音按钮、指纹、状态机全部失效）。
+// 优先级：显式 AUTO_APPLY_ALERT_DIR > 测试注入的 LOG_DIR > ~/.yuanquan（托盘与 watchdog 共享）
+var ALERT_DIR = process.env.AUTO_APPLY_ALERT_DIR ||
+  (process.env.AUTO_APPLY_LOG_DIR || null) ||
+  path.join(require('os').homedir(), '.yuanquan');
+var STATE = path.join(ALERT_DIR, 'alert-state.json');
+var MARKER = path.join(ALERT_DIR, 'intentional-stop.json');
 var CONFIG_FILE = path.join(ROOT, 'config', 'notify.local.json');
+var CONFIG_FILE_USER = path.join(ALERT_DIR, 'notify.local.json');
 
 function readJSON(f, dflt) {
   try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { return dflt; }
@@ -33,12 +40,15 @@ function writeJSON(f, o) {
 
 /** 读取通知配置（缺省值即推荐的降噪配置） */
 function config() {
+  // 仓库内配置 + 用户目录配置（后者优先：打包后 asar 只读，用户配置放 ~/.yuanquan）
   var c = readJSON(CONFIG_FILE, {}) || {};
+  var u = readJSON(CONFIG_FILE_USER, {}) || {};
+  var m = Object.assign({}, c, u);
   return {
-    wecomWebhook: c.wecomWebhook || process.env.WECOM_WEBHOOK || '',
-    quietStart: c.quietStart == null ? 22 : Number(c.quietStart),   // 含
-    quietEnd: c.quietEnd == null ? 8 : Number(c.quietEnd),          // 不含
-    digestTime: c.digestTime || '09:00',
+    wecomWebhook: m.wecomWebhook || process.env.WECOM_WEBHOOK || '',
+    quietStart: m.quietStart == null ? 22 : Number(m.quietStart),   // 含
+    quietEnd: m.quietEnd == null ? 8 : Number(m.quietEnd),          // 不含
+    digestTime: m.digestTime || '09:00',
   };
 }
 
@@ -115,7 +125,7 @@ function markSent(opts) {
 }
 
 module.exports = {
-  ROOT: ROOT, LOG_DIR: LOG_DIR,
+  ROOT: ROOT, LOG_DIR: LOG_DIR, ALERT_DIR: ALERT_DIR,
   config: config, readState: readState, writeState: writeState, updateState: updateState,
   markIntentionalStop: markIntentionalStop, clearIntentionalStop: clearIntentionalStop,
   readIntentionalStop: readIntentionalStop,
