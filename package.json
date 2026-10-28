@@ -29,15 +29,17 @@
       "config/**/*",
       "node_modules/**/*"
     ],
-    "files": [
-      "tray/**/*",
-      "index.js",
-      "menu.js",
-      "engine/**/*",
-      "platforms/**/*",
-      "config/**/*",
-      "package.json"
-    ],
+  "files": [
+    "tray/**/*",
+    "index.js",
+    "menu.js",
+    "engine/**/*",
+    "platforms/**/*",
+    "config/**/*",
+    "tools/alert-policy.js",
+    "tools/watchdog.js",
+    "package.json"
+  ],
     "mac": {
       "category": "public.app-category.productivity",
       "target": [

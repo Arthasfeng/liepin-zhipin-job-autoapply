@@ -7,6 +7,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const { loadAccounts, saveAccounts, ACCOUNT_FILE, SCHEDULE } = require('../config/accounts');
+const alertPolicy = require('../tools/alert-policy');
 
 const STATUS_FILE = '/tmp/auto-apply-status.json';
 // ===== 日志落盘 + 企业微信直推（2026-10-03 事故加固）=====
@@ -33,9 +34,14 @@ var _wecomLastAt = 0;
 function notifyWecom(text) {
   try {
     if (!/^https?:\/\//i.test(WECOM_WEBHOOK_URL)) return;
+    // 2026-10-28 降噪：一键静音生效期间不推送；相同内容 24h 内只发一次
+    if (alertPolicy.isMuted()) { appLog('告警已静音, 跳过: ' + String(text).split('\n')[0]); return; }
     var now = Date.now();
-    if (now - _wecomLastAt < 10 * 60 * 1000) return;   // 10 分钟冷却, 防轰炸
+    if (now - _wecomLastAt < 10 * 60 * 1000) { appLog('告警 10 分钟冷却中, 跳过'); return; }
+    var gate = alertPolicy.shouldSend({ key: 'tray-notify', text: text, level: 'P0', cooldownMs: 10 * 60 * 1000 });
+    if (!gate.ok) { appLog('告警跳过 (' + gate.reason + '): ' + String(text).split('\n')[0]); return; }
     _wecomLastAt = now;
+    alertPolicy.markSent({ key: 'tray-notify', text: text });
     var body = JSON.stringify({ msgtype: 'text', text: { content: text } });
     var u = new URL(WECOM_WEBHOOK_URL);
     require('https').request({
@@ -240,7 +246,20 @@ function updateTrayMenu() {
     click: showStats,
   });
   template.push({ type: 'separator' });
-  template.push({ label: '退出', click: function() { stopAll(); clearSchedule(); app.quit(); } });
+  var muted = alertPolicy.isMuted();
+  template.push({
+    label: muted ? '🔔 恢复告警' : '🔕 暂停告警 24h',
+    click: function() {
+      if (alertPolicy.isMuted()) { alertPolicy.setMute(0); appLog('已恢复告警推送'); }
+      else { alertPolicy.setMute(24); appLog('已暂停告警 24h'); }
+      updateTrayMenu();
+    },
+  });
+  template.push({ label: '退出', click: function() {
+    // 2026-10-28: 写"主动停止"标记, 看门狗据此判定为用户主动退出 → 不再发"托盘已关闭"告警
+    try { alertPolicy.markIntentionalStop('tray-menu'); } catch (e) {}
+    stopAll(); clearSchedule(); app.quit();
+  } });
 
   tray.setContextMenu(Menu.buildFromTemplate(template));
   tray.setToolTip('自动投递 ' + statusLabel);
@@ -567,6 +586,8 @@ function showStats() {
 /* ====== 启动 ====== */
 app.whenReady().then(function() {
   appLog('==== 托盘启动 pid=' + process.pid + ' (加固版 2026-10-03) ====');
+  // 2026-10-28: 托盘已启动 → 清除"主动停止"标记（重启/重新打开都算恢复运行）
+  try { alertPolicy.clearIntentionalStop(); } catch (e) {}
   // 杀死其他托盘进程（确保本实例是唯一的）
   try {
     var myPid = process.pid;

@@ -1,5 +1,14 @@
 {
   "_说明": "本文件是通知凭据的本地配置模板。真实文件名为 notify.local.json, 已被 .gitignore 排除, 不会提交。",
   "_优先级": "环境变量 WECOM_WEBHOOK > 本文件 > config/defaults.js 的 notify.wecomWebhook",
-  "wecomWebhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的群机器人KEY"
+  "wecomWebhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的群机器人KEY",
+  "_告警降噪": "以下三项可选，不填则用默认值（推荐默认值）",
+  "quietStart": 22,
+  "quietEnd": 8,
+  "digestTime": "09:00",
+  "_字段说明": {
+    "quietStart": "静默时段开始小时（含），默认 22 点",
+    "quietEnd": "静默时段结束小时（不含），默认 8 点。P0（卡死/崩溃）可穿透静默时段",
+    "digestTime": "每日合并日报发送时间 HH:MM，默认 09:00。P1 异常合并成一条"
+  }
 }

@@ -1,5 +1,5 @@
 /**
- * 自动投递 独立看门狗（2026-10-03 事故加固）
+ * 自动投递 独立看门狗（2026-10-03 事故加固 / 2026-10-28 告警降噪重构）
  *
  * 为什么需要它: 10/2 卡死事故静默了 11 天。托盘自身的告警全挂在
  * "整轮结束/特定事件"上, 卡死时一个都到不了; 崩溃通知又把 code===null 静默了。
@@ -7,17 +7,26 @@
  *
  * 设计要点: 判定依据一律用 repo 内 logs/*.log（持久）, 不依赖 /tmp（macOS 会定期清理）。
  *
+ * 2026-10-28 告警模型重构（解决"一天几十条托盘已关闭"）:
+ *   - 托盘运行状态改为**状态机**: 只在 运行中→异常停止 的瞬间告警一次,
+ *     异常停止→恢复 时发一条"已恢复"闭环; 用户主动退出（intentional-stop 标记）完全不告警。
+ *   - 分级: P0 立即推（卡死/崩溃/异常退出）; P1 合并进每天 09:00 日报; P2 只落日志。
+ *   - 静默时段 22:00-08:00（P0 可穿透）; 相同内容 24h 指纹去重; 同类 6h 冷却。
+ *
  * 检查项:
  *   A) 本轮卡死   — 心跳文件在刷新(说明有运行) 但 updated 超过 8 分钟没动
- *   B) 该跑没跑   — 最近的排程日里, 日志没有"本轮启动"记录
- *   C) 日志异常   — 今日日志出现 STALL / FATAL / 异常退出
- *   D) 数据静默   — 最近几天有运行, 但没有任何一次投递成功
+ *   B) 托盘状态   — 状态变化告警（异常停止 / 恢复），主动停止不告警
+ *   B2) 排程未启动 — 排程日到了起投时间 +30min 仍无启动记录（进日报）
+ *   C) 日志异常   — 今日新增日志出现 STALL / FATAL / 异常退出
+ *   D) 数据静默   — 最近几天有运行, 但没有任何一次投递成功（进日报）
+ *   E) 服务端可达性 — 连续 3 次巡检不可达才进日报
  *
  * 用法: node tools/watchdog.js          (由 launchd 每 15 分钟调用)
  */
 var fs = require('fs');
 var path = require('path');
 var https = require('https');
+var policy = require('./alert-policy');
 
 var ROOT = path.join(__dirname, '..');
 // 2026-10-05: 允许测试注入独立目录。此前测试直接读写 logs/ —— 在真实机器上跑时
@@ -27,7 +36,6 @@ var HEARTBEAT = process.env.AUTO_APPLY_HEARTBEAT || '/tmp/auto-apply-heartbeat.j
 var SCHEDULE = path.join(ROOT, 'config', 'schedule-data.json');
 var STATE = path.join(LOG_DIR, 'watchdog-state.json');
 var COOLDOWN_MS = 30 * 60 * 1000;
-// 每类告警可单独设冷却（服务端掉线是"慢事件", 6 小时提醒一次足够, 避免刷屏）
 var COOLDOWN_OVERRIDE = { 'board-down': 6 * 60 * 60 * 1000 };
 var DAY_MAP = [6, 0, 1, 2, 3, 4, 5];   // JS getDay(0=周日) → 周一=0 的索引
 
@@ -51,15 +59,15 @@ function webhook() {
 function loadState() { try { return JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (e) { return {}; } }
 function saveState(s) { try { fs.mkdirSync(LOG_DIR, { recursive: true }); fs.writeFileSync(STATE, JSON.stringify(s)); } catch (e) {} }
 
-function alertOnce(key, text) {
-  var st = loadState();
-  var now = Date.now();
-  var cd = COOLDOWN_OVERRIDE[key] || COOLDOWN_MS;
-  if (st[key] && now - st[key] < cd) { log('冷却中, 跳过告警 ' + key); return false; }
-  st[key] = now;
-  saveState(st);
-  var url = webhook();
-  if (!/^https?:\/\//i.test(url)) { log('未配置 webhook, 告警仅落日志: ' + key); return false; }
+/* ==================== 告警分发 ==================== */
+
+/** 直接推送（P0）。仍受静音/指纹/冷却约束 */
+function sendNow(key, text, cooldownMs) {
+  var gate = policy.shouldSend({ key: key, text: text, level: 'P0', cooldownMs: cooldownMs });
+  if (!gate.ok) { log('跳过告警 [' + key + ']: ' + gate.reason); return false; }
+  var url = (gate.cfg && gate.cfg.wecomWebhook) || webhook();
+  if (!/^https?:\/\//i.test(url)) { log('未配置 webhook, 告警仅落日志: ' + key); policy.markSent({ key: key, text: text }); return false; }
+  policy.markSent({ key: key, text: text });
   try {
     var body = JSON.stringify({ msgtype: 'text', text: { content: text } });
     var u = new URL(url);
@@ -73,10 +81,70 @@ function alertOnce(key, text) {
   return true;
 }
 
+/** P1 入日报队列（不立即打扰） */
+function queue(key, text) {
+  policy.updateState(function (s) {
+    s.pending = s.pending || [];
+    if (!s.pending.some(function (p) { return p.text === text; })) s.pending.push({ at: Date.now(), text: text });
+  });
+  log('已入日报队列 [' + key + ']: ' + String(text).split('\n')[0]);
+}
+
+/** 每天 digestTime 后第一次巡检发送合并日报 */
+function maybeDigest() {
+  var cfg = policy.config();
+  var now = new Date();
+  var parts = String(cfg.digestTime || '09:00').split(':');
+  var dh = parseInt(parts[0], 10), dm = parseInt(parts[1] || '0', 10);
+  var today = ymd(now);
+  var st = policy.readState();
+  if (st.digestSentOn === today) return;
+  var nowMin = now.getHours() * 60 + now.getMinutes();
+  var targetMin = dh * 60 + dm;
+  if (nowMin < targetMin || nowMin > targetMin + 15) return;
+
+  if (!(st.pending && st.pending.length)) {
+    policy.updateState(function (s) { s.digestSentOn = today; });
+    return;
+  }
+  var lines = st.pending.map(function (p) { return '· ' + String(p.text).split('\n')[0]; });
+  var text = '📊 自动投递日报 · ' + today + '\n' + lines.join('\n') +
+    '\n状态: ' + (st.tray === 'running' ? '运行中' : st.tray === 'stopped_intentional' ? '已主动停止' : '未运行') +
+    '\n时间: ' + now.toLocaleString('zh-CN');
+
+  var gate = policy.shouldSend({ key: 'digest', text: text, level: 'P1' });
+  if (!gate.ok) { log('日报未发送: ' + gate.reason); return; }
+  var url = gate.cfg && gate.cfg.wecomWebhook;
+  if (!/^https?:\/\//i.test(url)) {
+    log('未配置 webhook, 日报仅落日志:\n' + text);
+    policy.updateState(function (s) { s.pending = []; s.digestSentOn = today; });
+    return;
+  }
+
+  policy.markSent({ key: 'digest', text: text });
+  policy.updateState(function (s) { s.pending = []; s.digestSentOn = today; });
+  try {
+    var body = JSON.stringify({ msgtype: 'text', text: { content: text } });
+    var u = new URL(url);
+    https.request({
+      hostname: u.hostname, path: u.pathname + u.search, method: 'POST', family: 4,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+    }, function (res) { res.resume(); log('日报已发送 status=' + res.statusCode); })
+      .on('error', function (e) { log('日报发送失败: ' + e.message); }).end(body);
+  } catch (e) { log('日报异常: ' + e.message); }
+  log('日报已发送: ' + today);
+}
+
+/** 兼容旧调用：等同 P0 直接推送 */
+function alertOnce(key, text) { return sendNow(key, text, COOLDOWN_OVERRIDE[key] || COOLDOWN_MS); }
+
+/* ==================== 巡检 ==================== */
+
 function checks(nowIn) {
   var now = nowIn || Date.now();
   var issues = [];
   var sched = {};
+  var trayStateNow = null;   // 供 B2/D 判断：主动停止时不催
   try { sched = JSON.parse(fs.readFileSync(SCHEDULE, 'utf8')); } catch (e) {}
 
   // ---- A) 本轮卡死（心跳在刷新, 但真进度停在 8 分钟前）----
@@ -85,36 +153,93 @@ function checks(nowIn) {
       var hb = JSON.parse(fs.readFileSync(HEARTBEAT, 'utf8'));
       var written = hb.written || 0, updated = hb.updated || 0;
       if (now - written < 10 * 60 * 1000 && now - updated > 8 * 60 * 1000) {
-        issues.push({ key: 'stalled', text: '🛑 自动投递疑似卡死\n心跳文件仍在刷新, 但已 ' +
-          Math.round((now - updated) / 60000) + ' 分钟没有任何进度\n最后进度: ' + (hb.what || '?') + ' (pid=' + hb.pid + ')' });
+        issues.push({ level: 'P0', key: 'stalled', cooldownMs: 6 * 3600 * 1000,
+          text: '🛑 自动投递疑似卡死\n心跳文件仍在刷新, 但已 ' +
+            Math.round((now - updated) / 60000) + ' 分钟没有任何进度\n最后进度: ' + (hb.what || '?') + ' (pid=' + hb.pid + ')\n\n👉 处理: 托盘点「停止所有」再「立即运行」' });
       }
     }
   } catch (e) { log('检查A失败: ' + e.message); }
 
-  // ---- B) 该跑没跑（看最近 4 天的持久日志）----
+  // ---- B) 托盘运行状态（状态机：只在状态变化时告警）----
   try {
-    // 只判定"日志体系建立以来"的日子, 避免刚部署时把历史日期误判为漏跑
-    var earliestLog = null;
+    var marker = policy.readIntentionalStop();
+    var hbFresh = false;
     try {
-      var files = fs.readdirSync(LOG_DIR).filter(function (f) { return /^run-\d{4}-\d{2}-\d{2}\.log$/.test(f); }).sort();
-      if (files.length) earliestLog = files[0].slice(4, 14);
+      if (fs.existsSync(HEARTBEAT)) {
+        var hb2 = JSON.parse(fs.readFileSync(HEARTBEAT, 'utf8'));
+        hbFresh = (now - (hb2.written || 0)) < 30 * 60 * 1000;
+      }
     } catch (e) {}
-    var missed = [];
-    for (var back = 0; back < 4; back++) {
-      var d = new Date(now - back * 86400000);
-      if ((sched.days || []).indexOf(DAY_MAP[d.getDay()]) < 0) continue;        // 非排程日
-      if (back === 0 && new Date(now).getHours() < 9) continue;                  // 今天还没到点, 不苛责
-      if (!earliestLog && back > 0) continue;                                    // 从未有过日志: 只判今天
-      if (earliestLog && ymd(d) < earliestLog) continue;                         // 日志体系之前的日子不判
-      var txt = readLog(d);
-      if (!txt) { missed.push(ymd(d) + '(无日志, 托盘可能已退出)'); continue; }
-      if (!/托盘启动子进程|本轮启动/.test(txt)) missed.push(ymd(d) + '(0次启动)');
+    var logFresh = false;
+    try { logFresh = (now - fs.statSync(logFileFor(new Date(now))).mtimeMs) < 60 * 60 * 1000; } catch (e) {}
+
+    // 标记有效性：主动退出标记必须晚于最近一次日志写入，否则说明程序之后又运行过（标记已过时），
+    // 不能再用它掩盖真实崩溃。取今天/昨天的日志 mtime。
+    var newestLogMtime = 0;
+    for (var lb = 0; lb < 2; lb++) {
+      try {
+        var stt = fs.statSync(logFileFor(new Date(now - lb * 86400000)));
+        if (stt.mtimeMs > newestLogMtime) newestLogMtime = stt.mtimeMs;
+      } catch (e) {}
     }
-    if (missed.length) {
-      issues.push({ key: 'missed-run', text: '📭 自动投递在排程日没有运行: ' + missed.join(', ') +
-        '\n说明托盘已退出 或 定时链断了\n(日志目录 ~/Downloads/job-auto-apply/logs/)' });
+    var markerValid = !!(marker && marker.at && marker.at >= newestLogMtime);
+
+    var curState;
+    if (hbFresh || logFresh) curState = 'running';
+    else if (markerValid) curState = 'stopped_intentional';
+    else curState = 'stopped_unexpected';
+    trayStateNow = curState;
+
+    var stB = policy.readState();
+    var prev = stB.tray || 'unknown';
+    if (curState !== prev) {
+      var downMs = stB.trayChangedAt ? now - stB.trayChangedAt : 0;
+      policy.updateState(function (s) { s.tray = curState; s.trayChangedAt = now; });
+      log('托盘状态变化: ' + prev + ' → ' + curState);
+
+      if (curState === 'stopped_unexpected') {
+        var hrs = downMs > 0 ? Math.round(downMs / 3600000) : 0;
+        issues.push({ level: 'P0', key: 'tray-stopped', cooldownMs: 6 * 3600 * 1000,
+          text: '⚠️ 自动投递已停止（非正常）\n\n' +
+            '状态: 已停止' + (hrs > 0 ? ' ' + hrs + ' 小时' : '（刚刚发现）') + '，仍未恢复\n' +
+            '原因: 未见主动退出记录（可能是崩溃 / 被系统结束 / 强退）\n' +
+            '影响: 排程时段内不会自动投递\n\n' +
+            '👉 处理: 打开「源圈求职自动刷」托盘 → 点「立即运行」\n' +
+            '（若今天本来就不打算投递，可忽略，本条不会再重复提醒）' });
+      } else if (curState === 'running' && prev === 'stopped_unexpected') {
+        // 只在"异常停止 → 恢复"时发闭环通知；主动退出后再启动，用户本来就知道，不打扰
+        issues.push({ level: 'P0', key: 'tray-recovered', cooldownMs: 0,
+          text: '✅ 自动投递已恢复\n恢复时间: ' + new Date(now).toLocaleString('zh-CN') +
+            '\n状态: 运行中，将按定时设置继续投递' });
+      }
+      // stopped_intentional → 用户主动退出，不告警
     }
   } catch (e) { log('检查B失败: ' + e.message); }
+
+  // ---- B2) 排程日到点仍未启动（进日报，不反复推）----
+  try {
+    var nowD = new Date(now);
+    var dayIdx = DAY_MAP[nowD.getDay()];
+    // 用户主动停止 → 不催"为什么没启动"
+    if (trayStateNow === 'stopped_intentional') {
+      // 主动停止属于预期状态，跳过
+    } else if ((sched.days || []).indexOf(dayIdx) >= 0) {
+      var curMin = nowD.getHours() * 60 + nowD.getMinutes();
+      var firstStart = null;
+      (sched.ranges || []).forEach(function (r) {
+        var a = String(r.start || '09:00').split(':');
+        var m = (+a[0]) * 60 + (+a[1] || 0);
+        if (firstStart === null || m < firstStart) firstStart = m;
+      });
+      if (firstStart !== null && curMin > firstStart + 30) {
+        var txt = readLog(nowD);
+        if (!/托盘启动子进程|本轮启动/.test(txt)) {
+          issues.push({ level: 'P1', key: 'missed-start',
+            text: '📭 今天排程已开始 30 分钟，但没有启动记录（托盘未运行或定时链未触发）' });
+        }
+      }
+    }
+  } catch (e) { log('检查B2失败: ' + e.message); }
 
   // ---- C) 今日日志异常（增量扫描：只看上次检查之后新增的行）----
   // 2026-10-05 修复: 原来每次都取"最后 150 行"重新判定, 于是同一条 STALL/异常退出
@@ -136,11 +261,14 @@ function checks(nowIn) {
       fs.closeSync(fd);
       var seg = buf.toString('utf8');
       var lines = seg.split('\n');
-      if (/STALL:/.test(seg)) issues.push({ key: 'stall-log', text: '🛑 日志出现卡死中止记录(STALL)\n请看 ~/Downloads/job-auto-apply/logs/run-' + todayStr + '.log' });
+      if (/STALL:/.test(seg)) issues.push({ level: 'P0', key: 'stall-log', cooldownMs: 6 * 3600 * 1000,
+        text: '🛑 日志出现卡死中止记录(STALL)\n请看 logs/run-' + todayStr + '.log\n\n👉 处理: 托盘点「停止所有」再「立即运行」' });
       var fat = lines.filter(function (l) { return /FATAL|未捕获异常/.test(l); }).slice(-3).join('\n');
-      if (fat) issues.push({ key: 'fatal', text: '💀 自动投递进程崩溃(FATAL)\n' + fat.slice(0, 400) });
+      if (fat) issues.push({ level: 'P0', key: 'fatal', cooldownMs: 6 * 3600 * 1000,
+        text: '💀 自动投递进程崩溃(FATAL)\n' + fat.slice(0, 400) + '\n\n👉 处理: 托盘点「立即运行」' });
       var ab = lines.filter(function (l) { return /异常退出|子进程退出: code=/.test(l); }).slice(-3).join('\n');
-      if (ab) issues.push({ key: 'abnormal-exit', text: '⚠️ 自动投递异常退出\n' + ab.slice(0, 400) });
+      if (ab) issues.push({ level: 'P0', key: 'abnormal-exit', cooldownMs: 6 * 3600 * 1000,
+        text: '⚠️ 自动投递异常退出\n' + ab.slice(0, 400) + '\n\n👉 处理: 托盘点「立即运行」' });
       st2[scanKey] = size;
       saveState(st2);
     }
@@ -149,24 +277,30 @@ function checks(nowIn) {
   // ---- D) 数据静默（最近几天有运行, 但一次成功都没有）----
   try {
     var daysWithRun = 0, anySuccess = false;
-    for (var b2 = 0; b2 < 4; b2++) {
-      var dd = new Date(now - b2 * 86400000);
-      var tt2 = readLog(dd);
-      if (!tt2) continue;
-      daysWithRun++;
-      if (/成功:[1-9]/.test(tt2)) { anySuccess = true; break; }
-    }
-    if (daysWithRun >= 2 && !anySuccess) {
-      issues.push({ key: 'no-success', text: '📉 最近 ' + daysWithRun + ' 天有运行记录, 但没有任何一次投递成功\n疑似: 登录态失效 / 职位池投穿 / 卡死\n看板 data.organicomm.com 若也无新数据, 即为断流' });
+    // 用户主动停止 → 不再追"有运行但没成功"（是预期内停止，不是故障）
+    if (trayStateNow !== 'stopped_intentional') {
+      for (var b2 = 0; b2 < 4; b2++) {
+        var dd = new Date(now - b2 * 86400000);
+        var tt2 = readLog(dd);
+        if (!tt2) continue;
+        daysWithRun++;
+        if (/成功:[1-9]/.test(tt2)) { anySuccess = true; break; }
+      }
+      if (daysWithRun >= 2 && !anySuccess) {
+        issues.push({ level: 'P1', key: 'no-success',
+          text: '📉 最近 ' + daysWithRun + ' 天有运行记录, 但没有任何一次投递成功（疑似登录失效 / 职位池投穿 / 卡死）' });
+      }
     }
   } catch (e) { log('检查D失败: ' + e.message); }
 
   return issues;
 }
 
-/** E) 服务端可达性（看板 /api/health）—— 2026-10-05 新增
- *  背景: NAS 重启后看板服务没自启, data.organicomm.com 变成 502/530,
- *  客户端上报静默积压却没有任何告警。这条独立探测服务端, 掉线 6 小时最多提醒一次。 */
+/**
+ * E) 服务端可达性（看板 /api/health）
+ * 背景: NAS 重启后看板服务没自启, data.organicomm.com 变成 502/530,
+ * 客户端上报静默积压却没有任何告警。单次不可达毫无意义 → 连续 3 次巡检才进日报。
+ */
 function boardCheck(attempt) {
   attempt = attempt || 1;
   return new Promise(function (resolve) {
@@ -175,24 +309,14 @@ function boardCheck(attempt) {
     function giveUp(detail) {
       if (settled) return;
       settled = true;
-      if (attempt < 3) {                       // 单次网络抖动不代表服务端挂了 → 隔 3 秒重试
-        setTimeout(function () { resolve(boardCheck(attempt + 1)); }, 3000);
-        return;
-      }
-      // 2026-10-05 实测: 这台机器到 Cloudflare 的链路成片抖动（同一分钟内 curl 4/5 超时、
-      // node 5/5 正常），单次不可达毫无意义 —— 必须连续多次巡检都不可达才值得打扰人。
+      if (attempt < 3) { setTimeout(function () { resolve(boardCheck(attempt + 1)); }, 3000); return; }
       var st = loadState();
       var streak = (st['board-fail-streak'] || 0) + 1;
       st['board-fail-streak'] = streak;
       saveState(st);
-      if (streak < 3) {
-        log('看板探测失败 第' + streak + '/3 次（疑似链路抖动, 暂不告警）: ' + detail);
-        resolve([]);
-        return;
-      }
-      resolve([{ key: 'board-down',
-        text: '🌐 看板服务端连续 ' + streak + ' 次巡检不可达 — ' + url + '\n' + (detail || '') +
-          '\n客户端上报会积压(本地缓冲, 数据不丢但看板停更)\n检查: NAS 在线? / job-board 进程在跑? / Cloudflare 隧道?' }]);
+      if (streak < 3) { log('看板探测失败 第' + streak + '/3 次（疑似链路抖动, 暂不告警）: ' + detail); resolve([]); return; }
+      resolve([{ level: 'P1', key: 'board-down',
+        text: '🌐 看板服务端连续 ' + streak + ' 次巡检不可达 — ' + url + '（客户端上报会积压，数据不丢但看板停更）' }]);
     }
     function success() {
       if (settled) return;
@@ -226,12 +350,18 @@ if (require.main === module) {
   (async function () {
     var issues = checks();
     try { issues = issues.concat(await boardCheck()); } catch (e) {}
-    if (!issues.length) { log('巡检正常'); return; }
+
     issues.forEach(function (it) {
-      log('发现问题 [' + it.key + ']: ' + it.text.split('\n')[0]);
-      alertOnce(it.key, it.text + '\n时间: ' + new Date().toLocaleString('zh-CN'));
+      log('发现问题 [' + it.key + '] lvl=' + it.level + ': ' + it.text.split('\n')[0]);
+      var full = it.text + '\n时间: ' + new Date().toLocaleString('zh-CN');
+      if (it.level === 'P1') queue(it.key, it.text);
+      else if (it.level === 'P2') log('P2 仅日志: ' + it.key);
+      else sendNow(it.key, full, it.cooldownMs);
     });
+
+    try { maybeDigest(); } catch (e) { log('日报失败: ' + e.message); }
+    if (!issues.length) log('巡检正常');
   })();
 }
 
-module.exports = { checks: checks, alertOnce: alertOnce, boardCheck: boardCheck };
+module.exports = { checks: checks, alertOnce: alertOnce, sendNow: sendNow, queue: queue, maybeDigest: maybeDigest, boardCheck: boardCheck };
