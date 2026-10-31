@@ -96,8 +96,8 @@ function runGates(profile, job) {
   var minK = (profile.preferences.salary && profile.preferences.salary.min_monthly_k) || 0;
   if (sal) {
     var passSal = sal.max >= minK;
-    gates.push({ id: 'salary', status: passSal ? 'PASS' : 'FAIL', note: '薪资 ' + job.salary + '（折算月薪 ' + sal.min + '-' + sal.max + 'k），下限 ' + minK + 'k' });
-    if (!passSal) return gates;
+    // 薪资是「期望」不是硬门槛：低于期望仍参与评分，但会被降档（见 scoreJob）
+    gates.push({ id: 'salary', status: passSal ? 'PASS' : 'LOW', note: '薪资 ' + job.salary + '（折算月薪 ' + sal.min + '-' + sal.max + 'k），期望下限 ' + minK + 'k' });
   } else {
     gates.push({ id: 'salary', status: 'FLAG', note: '薪资未写明（' + (job.salary || '空') + '），需人工确认' });
   }
@@ -291,8 +291,15 @@ function scoreJob(profile, job) {
   if (rf.downgraded) gaps.push('职级可能下沉：' + rf.downgraded);
   if (ca.drainer) gaps.push('命中消耗项：' + ca.drainer);
   if (ex.requiredYears && ex.haveYears < ex.requiredYears) gaps.push('年限不足（要求 ' + ex.requiredYears + ' 年，本人 ' + ex.haveYears + ' 年）');
+  if (salGate && salGate.status === 'LOW') gaps.push('薪资低于期望：' + salGate.note + '（可谈则仍值得接触）');
 
   var flagged = gates.filter(function (g) { return g.status === 'FLAG'; }).map(function (g) { return g.note; });
+
+  // 薪资低于期望 → 降档（保留可见性，不做硬淘汰）
+  var salGate = gates.filter(function (g) { return g.id === 'salary'; })[0];
+  if (salGate && salGate.status === 'LOW') {
+    total = Math.min(total, 55);
+  }
 
   // 异地封顶：城市偏好分低于 60 时，即使总分够也不给"强烈推荐"（异地成本是真实约束）
   var verdict = verdictOf(total);

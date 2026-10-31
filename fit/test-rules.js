@@ -24,7 +24,10 @@ function score(id) { return rules.scoreJob(profile, byId[id]); }
 
 console.log('\n[1] 硬门禁');
 ok('保险电销被黑名单拦下', score('F4').verdict === '门禁未通过');
-ok('客服经理(20-30k)被薪资下限拦下', score('F5').verdict === '门禁未通过');
+var f5 = score('F5');
+ok('客服经理(20-30k) 不淘汰、仍参与评分', !!f5.dims.skill);
+ok('客服经理 总分被降档到 <=55', f5.total <= 55, '实际 ' + f5.total);
+ok('客服经理 不给强烈推荐', f5.verdict !== '强烈推荐', f5.verdict);
 
 console.log('\n[2] 强匹配岗位');
 ['F1', 'F2', 'F6'].forEach(function (id) {
