@@ -9,11 +9,11 @@ const fs = require('fs');
 const { loadAccounts, saveAccounts, ACCOUNT_FILE, SCHEDULE } = require('../config/accounts');
 const alertPolicy = require('../tools/alert-policy');
 
-const STATUS_FILE = '/tmp/auto-apply-status.json';
+const STATUS_FILE = require('../config/instance').STATUS_FILE;
 // ===== 日志落盘 + 企业微信直推（2026-10-03 事故加固）=====
 // 背景: 子进程输出被吞进内存管道, 卡死/崩溃后无任何现场可查;
 // 退出告警又用 code!==null 提前 return, 把"被信号杀死"这条最常见的路径彻底静默 → 静默了 11 天。
-var APP_LOG_DIR = path.join(__dirname, '..', 'logs');
+var APP_LOG_DIR = require('../config/instance').LOG_DIR;
 // 本地日期（toISOString 是 UTC, 凌晨会错位, 2026-10-03 修正）
 function ymdLocal(d) { var p = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
 function appLogFile() { return path.join(APP_LOG_DIR, 'run-' + ymdLocal(new Date()) + '.log'); }
@@ -337,7 +337,7 @@ ipcMain.on('add-account', function(ev, data) {
   var name = data.name || (data.platform === 'liepin' ? '猎聘' : 'Boss直聘') + String.fromCharCode(64 + count) + '账号';
   all.push({
     id: id, name: name, platform: data.platform,
-    profileDir: '/tmp/auto-apply/' + id,
+    profileDir: require('../config/instance').tmp('/' + id),
     keywords: { search: [], jobTitle: [] },
     greeting: '您好，看到贵公司在招聘相关岗位，我有相关经验，方便沟通下吗？',
     enabled: true,
@@ -371,7 +371,7 @@ function startAll(scheduleMode) {
   var stack = new Error().stack.split('\n').slice(2,5).join(' → ');
   console.log('[Tray] >>> startAll from:', stack);
   // 写入文件供排查
-  try { fs.appendFileSync('/tmp/auto-apply-start.log', new Date().toISOString() + ' startAll scheduleMode=' + scheduleMode + ' stack=' + stack + '\n'); } catch(e) {}
+  try { fs.appendFileSync(require('../config/instance').tmp('-start.log'), new Date().toISOString() + ' startAll scheduleMode=' + scheduleMode + ' stack=' + stack + '\n'); } catch(e) {}
   if (isRunning) { console.log('[Tray] isRunning=true, ignored'); return; }
   // node 绝对路径：从 Launchpad/GUI 启动时 PATH 精简，找不到 node
   var NODE_BIN = process.env.AUTO_APPLY_NODE || '/usr/local/bin/node';
@@ -538,7 +538,7 @@ ipcMain.on('schedule-saved', function(ev, dataStr) {
 });
 
 function showStats() {
-  var dailyFile = '/tmp/auto-apply-daily-stats.json';
+  var dailyFile = require('../config/instance').DAILY_STATS_FILE;
   var daily = {};
   try { daily = JSON.parse(fs.readFileSync(dailyFile, 'utf8')); } catch(e) {}
 

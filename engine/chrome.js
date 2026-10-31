@@ -9,14 +9,15 @@ const HumanMouse = require('./human-mouse');
 var DEFAULT_OP_TIMEOUT = 20000;
 // /json 探测超时
 var CONNECT_FETCH_TIMEOUT = 3000;
+var INSTANCE = require('../config/instance');
 // WS 建连超时
 var CONNECT_WS_TIMEOUT = 5000;
 
 class ChromeEngine {
   constructor(opts) {
-    this.port = (opts && opts.remoteDebugPort) || 9222;
+    this.port = (opts && opts.remoteDebugPort) || INSTANCE.PORT_BASE;
     this.path = (opts && opts.chromePath) || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-    this.dataDir = (opts && opts.userDataDir) || '/tmp/auto-apply-chrome';
+    this.dataDir = (opts && opts.userDataDir) || INSTANCE.CHROME_DATA_DIR;
     this.opTimeout = (opts && opts.opTimeout) || DEFAULT_OP_TIMEOUT;
     this.proc = null;
     this.ws = null;

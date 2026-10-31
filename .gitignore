@@ -1,3 +1,6 @@
 logs/
 node_modules/
 *.log
+
+# v2 评分器输出
+fit/out/

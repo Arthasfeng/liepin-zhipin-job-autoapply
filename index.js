@@ -7,6 +7,7 @@ const notifier = require('./notifier');
 const APP_CONFIG = require('./config/defaults');
 const fs = require('fs');
 const experiment = require('./risk/experiment');
+const INSTANCE = require('./config/instance');
 
 // 风控策略 RULE-1: 当日停投（日预算 + 平台拦截）—— 只做"降低风险"的动作
 var daystop = require('./risk/daystop');
@@ -16,8 +17,8 @@ var cycle = require('./risk/cycle');
 // ★固定端口映射(2026-10-21 修复端口串号): 端口必须绑定账号, 不能用数组下标 9222+i。
 //   原因: 账号子集变化(BossA满150被剔除)时下标漂移 → 复用模式连到别的账号的窗口(错站)
 //   → 假"登录态失效"、企微误告警、看起来像被平台登出。
-var _FIXED_PORT_MAP = { 'liepin-a': 9222, 'boss-a': 9223, 'liepin-b': 9224, 'boss-b': 9225 };
-function accountPort(a, i) { return _FIXED_PORT_MAP[a.id] || (9222 + i); }
+var _FIXED_PORT_MAP = INSTANCE.PORT_MAP;
+function accountPort(a, i) { return INSTANCE.accountPort(a.id, i); }
 
 function safeRecord(evt) {
   try { jobBoard.record(evt); } catch (e) { /* 静默忽略采集错误 */ }
@@ -56,7 +57,7 @@ function dumpRing(reason) {
 // 进度心跳（供卡死自检 + 外部看门狗使用）
 // 2026-10-05 修正语义: 进度 = "处理完一张卡"(含跳过/失败), 或"投递成功/切换模式"。
 // 真卡死 = 卡片指针不再前进; 而不是"没有成功投递"(整页已处理过是正常现象)。
-var HEARTBEAT_FILE = '/tmp/auto-apply-heartbeat.json';
+var HEARTBEAT_FILE = INSTANCE.HEARTBEAT_FILE;
 var _lastProgressAt = Date.now();
 var _lastProgressWhat = '启动';
 function bumpProgress(what) {
@@ -121,7 +122,7 @@ function cardGap(af) {
 }
 
 // 状态报告 — 每个 Runner 定期写入
-var STATUS_FILE = '/tmp/auto-apply-status.json';
+var STATUS_FILE = INSTANCE.STATUS_FILE;
 function reportStatus(acct, data) {
   try {
     var all = {};
@@ -132,7 +133,7 @@ function reportStatus(acct, data) {
 }
 
 // 断点续传 — 保存/恢复进度
-var STATE_DIR = '/tmp/auto-apply-state';
+var STATE_DIR = INSTANCE.STATE_DIR;
 try { fs.mkdirSync(STATE_DIR, { recursive: true }); } catch(e) {}
 
 function statePath(acctId) { return STATE_DIR + '/' + acctId + '.json'; }
@@ -158,7 +159,7 @@ function clearRunState(acctId) {
 }
 
 // 账号运行锁 — 防止同一账号同时跑多个实例
-var LOCK_DIR = '/tmp/auto-apply-locks';
+var LOCK_DIR = INSTANCE.LOCK_DIR;
 try { fs.mkdirSync(LOCK_DIR, { recursive: true }); } catch(e) {}
 
 function tryLock(acctId) {
@@ -178,7 +179,7 @@ function releaseLock(acctId) {
 }
 
 // 每日汇总统计
-var DAILY_STATS_FILE = '/tmp/auto-apply-daily-stats.json';
+var DAILY_STATS_FILE = INSTANCE.DAILY_STATS_FILE;
 
 function loadDailyStats() {
   try { return JSON.parse(fs.readFileSync(DAILY_STATS_FILE, 'utf8')); } catch(e) { return {}; }

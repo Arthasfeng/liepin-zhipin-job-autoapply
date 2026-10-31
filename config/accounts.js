@@ -27,7 +27,9 @@ const DEFAULT_ACCOUNTS = [
 ];
 
 // 用户数据目录（打包后项目目录只读，数据存到用户主目录）
-const DATA_DIR = require('path').join(require('os').homedir(), '.yuanquan');
+// 2026-10-28: 支持实例隔离，v2 开发版写入 ~/.yuanquan-v2，不污染生产数据
+const INSTANCE = require('./instance');
+const DATA_DIR = INSTANCE.DATA_DIR;
 try { require('fs').mkdirSync(DATA_DIR, { recursive: true }); } catch(e) {}
 
 const ACCOUNT_FILE = require('path').join(DATA_DIR, 'accounts-data.json');
@@ -58,10 +60,10 @@ if (process.env.CHROME_PATH) CHROME_PATH = process.env.CHROME_PATH;
 
 const CHROME_CONFIG = {
   path: CHROME_PATH,
-  debugPort: 9222,
+  debugPort: INSTANCE.PORT_BASE,
   restartPerKeyword: true,
   maxLife: 60 * 60 * 1000,
-  userDataDir: '/tmp/auto-apply-chrome',
+  userDataDir: INSTANCE.CHROME_DATA_DIR,
 };
 
 // ===== 加载保存账号 =====
