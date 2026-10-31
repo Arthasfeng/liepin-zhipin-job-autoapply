@@ -53,10 +53,21 @@ var jobF2 = JSON.parse(JSON.stringify(byId.F2));
 var raw = rules.scoreJob(profile2, jobF2);
 ok('F2 未被描述里的「服务协同」改判为客服族', raw.total >= 75, '实际 ' + raw.total);
 
-console.log('\n[6] 薪资解析');
-ok('35-55k → {35,55}', JSON.stringify(rules.parseSalary('35-55k')) === '{"min":35,"max":55}');
+console.log('\n[6] 城市偏好分级');
+ok('上海 → 100', rules.cityTier(profile,'上海').tier === 100);
+ok('杭州 → 95', rules.cityTier(profile,'杭州').tier === 95);
+ok('苏州 → 85', rules.cityTier(profile,'苏州').tier === 85);
+ok('宁波 → 70（江浙沪其他）', rules.cityTier(profile,'宁波').tier === 70);
+ok('成都 → 50（全国其他）', rules.cityTier(profile,'成都').tier === 50);
+ok('上海 > 杭州 > 苏州 > 成都', rules.cityTier(profile,'上海').tier > rules.cityTier(profile,'杭州').tier && rules.cityTier(profile,'杭州').tier > rules.cityTier(profile,'苏州').tier && rules.cityTier(profile,'苏州').tier > rules.cityTier(profile,'成都').tier);
+
+console.log('\n[6b] 薪资解析');
+var p1 = rules.parseSalary('35-55k');
+ok('35-55k → 35/55', p1.min === 35 && p1.max === 55, JSON.stringify(p1));
 ok('面议 → null', rules.parseSalary('面议') === null);
-ok('30-45K·14薪 → {30,45}', JSON.stringify(rules.parseSalary('30-45K·14薪')) === '{"min":30,"max":45}');
+ok('30-45K·14薪 → 30/45', rules.parseSalary('30-45K·14薪').min === 30 && rules.parseSalary('30-45K·14薪').max === 45);
+var w = rules.parseSalary('年薪150-200万');
+ok('年薪150-200万 → 125/166.7 月薪', w.min === 125 && Math.abs(w.max - 166.7) < 0.05, JSON.stringify(w));
 
 console.log('\n[7] 年限解析');
 ok('"10年以上" → 10', rules.parseRequiredYears('10年以上客服经验') === 10);

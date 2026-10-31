@@ -12,7 +12,9 @@
 
 'use strict';
 
-var WEIGHTS = { skill: 0.30, experience: 0.25, roleFamily: 0.15, career: 0.20, culture: 0.10 };
+// 2026-10-31 调整：城市从硬门禁改为偏好分级（上海>杭州>苏州>江浙沪其他>全国其他），
+// 因此新增 location 维度并重新分配权重（合计 1.00）。
+var WEIGHTS = { skill: 0.28, experience: 0.22, roleFamily: 0.15, career: 0.20, location: 0.10, culture: 0.05 };
 
 var LEVEL_UP = ['总监', '总经理', '副总裁', 'vp', 'coo', 'ceo', '合伙人', '负责人', 'head', 'director'];
 var LEVEL_DOWN = ['专员', '主管', '助理', '实习生', '组长', '班长', '客服员'];
@@ -20,14 +22,34 @@ var LEVEL_DOWN = ['专员', '主管', '助理', '实习生', '组长', '班长',
 function norm(s) { return String(s || '').toLowerCase().replace(/[\s\u3000]+/g, ''); }
 
 /** 解析 "30-50k" "30-50K·14薪" "20k-40k" "面议" → {min,max} 单位 k */
+// 月薪口径统一为 k（千元/月）。中文岗位两种写法：
+//   "30-50k"      → 月薪，直接取
+//   "50-80万"     → 年薪（万元），换算月薪 = 万 / 1.2
+function toMonthlyK(v, unit) {
+  return unit === '万' ? Math.round((v / 1.2) * 10) / 10 : v;
+}
 function parseSalary(text) {
-  var s = String(text || '');
-  if (!s || /面议|薪资面议|negotiable/i.test(s)) return null;
-  var m = s.match(/(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)\s*[kK千万]/);
-  if (m) return { min: parseFloat(m[1]), max: parseFloat(m[2]) };
-  m = s.match(/(\d+(?:\.\d+)?)\s*[kK]/);
-  if (m) return { min: parseFloat(m[1]), max: parseFloat(m[1]) };
+  var s = String(text || '').replace(/\s+/g, '');
+  if (!s || /面议|negotiable/i.test(s)) return null;
+  var m = s.match(/(\d+(?:\.\d+)?)[-~到至](\d+(?:\.\d+)?)(万|[kK])/);
+  if (m) return { min: toMonthlyK(parseFloat(m[1]), m[3]), max: toMonthlyK(parseFloat(m[2]), m[3]), unit: m[3], raw: text };
+  m = s.match(/(\d+(?:\.\d+)?)(万|[kK])/);
+  if (m) { var v = toMonthlyK(parseFloat(m[1]), m[2]); return { min: v, max: v, unit: m[2], raw: text }; }
   return null;
+}
+
+/** 城市偏好分档：0-100。未在分档表内 → 默认档（全国其他城市） */
+function cityTier(profile, city) {
+  var tiers = (profile.preferences && profile.preferences.city_tiers) || [];
+  var c = norm(city);
+  if (c) {
+    for (var i = 0; i < tiers.length; i++) {
+      for (var j = 0; j < tiers[i].cities.length; j++) {
+        if (c.indexOf(norm(tiers[i].cities[j])) >= 0) return { tier: tiers[i].tier, label: tiers[i].label };
+      }
+    }
+  }
+  return { tier: (profile.preferences && profile.preferences.city_default_tier) || 50, label: c ? '全国其他' : '未写城市' };
 }
 
 /** 从文本里取最大年限要求，如 "10年以上" "3-5年" → 10 / 5 */
@@ -61,22 +83,20 @@ function runGates(profile, job) {
   gates.push({ id: 'blacklist', status: bad ? 'FAIL' : 'PASS', note: bad ? '命中排除词：' + bad : '无排除词' });
   if (bad) return gates;
 
-  // 2) 城市
-  var cities = profile.preferences.cities || [];
+  // 2) 城市：偏好分级，不作为硬门禁（可接受全国，只是偏好递减）
   if (job.city) {
-    var okCity = cities.some(function (c) { return norm(job.city).indexOf(norm(c)) >= 0 || norm(c).indexOf(norm(job.city)) >= 0; });
-    gates.push({ id: 'city', status: okCity ? 'PASS' : 'FAIL', note: '岗位城市 ' + job.city + (okCity ? ' 在可接受范围' : ' 不在可接受范围') });
-    if (!okCity) return gates;
+    var ct = cityTier(profile, job.city);
+    gates.push({ id: 'city', status: 'PASS', note: '城市 ' + job.city + ' → 偏好档 ' + ct.tier + (ct.label ? '（' + ct.label + '）' : '') });
   } else {
-    gates.push({ id: 'city', status: 'FLAG', note: '岗位未写城市，需人工确认' });
+    gates.push({ id: 'city', status: 'FLAG', note: '岗位未写城市，按默认档计分' });
   }
 
   // 3) 薪资下限
   var sal = parseSalary(job.salary);
-  var minK = profile.preferences.min_salary_k || 0;
+  var minK = (profile.preferences.salary && profile.preferences.salary.min_monthly_k) || 0;
   if (sal) {
     var passSal = sal.max >= minK;
-    gates.push({ id: 'salary', status: passSal ? 'PASS' : 'FAIL', note: '薪资 ' + job.salary + '，下限要求 ' + minK + 'k' });
+    gates.push({ id: 'salary', status: passSal ? 'PASS' : 'FAIL', note: '薪资 ' + job.salary + '（折算月薪 ' + sal.min + '-' + sal.max + 'k），下限 ' + minK + 'k' });
     if (!passSal) return gates;
   } else {
     gates.push({ id: 'salary', status: 'FLAG', note: '薪资未写明（' + (job.salary || '空') + '），需人工确认' });
@@ -246,20 +266,24 @@ function scoreJob(profile, job) {
   var ex = experienceScore(profile, job);
   var rf = roleFamilyScore(profile, job);
   var ca = careerScore(profile, job);
+  var lo = cityTier(profile, job.city);
   var cu = cultureScore(profile, job);
 
   var dims = {
-    skill: sk.score, experience: ex.score, roleFamily: rf.score, career: ca.score, culture: cu.score,
+    skill: sk.score, experience: ex.score, roleFamily: rf.score, career: ca.score,
+    location: lo.tier, culture: cu.score,
   };
   var total = Math.round(
     dims.skill * WEIGHTS.skill + dims.experience * WEIGHTS.experience +
-    dims.roleFamily * WEIGHTS.roleFamily + dims.career * WEIGHTS.career + dims.culture * WEIGHTS.culture
+    dims.roleFamily * WEIGHTS.roleFamily + dims.career * WEIGHTS.career +
+    dims.location * WEIGHTS.location + dims.culture * WEIGHTS.culture
   );
 
   var strengths = [];
   if (sk.matched.length) strengths.push('技能命中 ' + sk.matched.length + '/' + (job.must || []).length + '：' + sk.matched.map(function (m) { return m.skill; }).filter(function (v, i, a) { return a.indexOf(v) === i; }).join('、'));
   if (rf.family) strengths.push('岗位族匹配：' + rf.family);
   if (ca.titleHit) strengths.push('目标职级命中：' + ca.titleHit);
+  if (lo.tier >= 85) strengths.push('城市偏好命中：' + lo.label);
   if (ex.requiredYears && ex.haveYears >= ex.requiredYears) strengths.push('年限满足（要求 ' + ex.requiredYears + ' 年，本人 ' + ex.haveYears + ' 年）');
 
   var gaps = [];
@@ -270,18 +294,23 @@ function scoreJob(profile, job) {
 
   var flagged = gates.filter(function (g) { return g.status === 'FLAG'; }).map(function (g) { return g.note; });
 
+  // 异地封顶：城市偏好分低于 60 时，即使总分够也不给"强烈推荐"（异地成本是真实约束）
+  var verdict = verdictOf(total);
+  if (dims.location < 60 && verdict === '强烈推荐') verdict = '可以投递';
+
   return {
     job: job.title, company: job.company || '',
-    gates: gates, dims: dims, total: total, verdict: verdictOf(total),
+    gates: gates, dims: dims, total: total, verdict: verdict,
     strengths: strengths, gaps: gaps, flags: flagged,
     reasons: [
-      '技能 ' + dims.skill + '×30%',
-      '经验 ' + dims.experience + '×25%',
+      '技能 ' + dims.skill + '×28%',
+      '经验 ' + dims.experience + '×22%',
       '岗位族 ' + dims.roleFamily + '×15%',
       '职业方向 ' + dims.career + '×20%',
-      '环境 ' + dims.culture + '×10%',
+      '城市 ' + dims.location + '×10%',
+      '环境 ' + dims.culture + '×5%',
     ],
   };
 }
 
-module.exports = { scoreJob: scoreJob, parseSalary: parseSalary, parseRequiredYears: parseRequiredYears, verdictOf: verdictOf, WEIGHTS: WEIGHTS };
+module.exports = { scoreJob: scoreJob, parseSalary: parseSalary, parseRequiredYears: parseRequiredYears, cityTier: cityTier, verdictOf: verdictOf, WEIGHTS: WEIGHTS };
