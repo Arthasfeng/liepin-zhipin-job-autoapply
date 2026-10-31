@@ -21,6 +21,24 @@ var LEVEL_DOWN = ['专员', '主管', '助理', '实习生', '组长', '班长',
 
 function norm(s) { return String(s || '').toLowerCase().replace(/[\s\u3000]+/g, ''); }
 
+/**
+ * 标题清洗：平台卡片常把结构化信息拼进标题，例如
+ *   "客服总监【深圳-罗湖区】80-110k·15薪10年以上统招本科"
+ *   "新药研发总监【珠海-香洲区】30-40k·13薪5年"
+ * 不清掉会污染岗位族判定（"客服总监"被"本科"干扰）与职级下沉判断。
+ */
+function cleanTitle(s) {
+  return String(s || '')
+    .replace(/【[^】]*】/g, ' ')
+    .replace(/\d+(?:\.\d+)?\s*[-~到至]\s*\d+(?:\.\d+)?\s*[kK万][^\s]*/g, ' ')
+    .replace(/\d+(?:\.\d+)?\s*[kK万][^\s]*/g, ' ')
+    .replace(/\d+\s*[-~到至]\s*\d+\s*年/g, ' ')
+    .replace(/\d+\s*年以上/g, ' ')
+    .replace(/统招|本科|大专|硕士|博士|学历/g, ' ')
+    .replace(/[\s\u3000]+/g, ' ')
+    .trim();
+}
+
 /** 解析 "30-50k" "30-50K·14薪" "20k-40k" "面议" → {min,max} 单位 k */
 // 月薪口径统一为 k（千元/月）。中文岗位两种写法：
 //   "30-50k"      → 月薪，直接取
@@ -31,10 +49,12 @@ function toMonthlyK(v, unit) {
 function parseSalary(text) {
   var s = String(text || '').replace(/\s+/g, '');
   if (!s || /面议|negotiable/i.test(s)) return null;
+  // 历史数据把"30k"存成了 30000（元）—— 大于 1000 一律按元除以 1000
+  function fixUnit(v) { return v > 1000 ? Math.round(v / 10) / 100 : v; }
   var m = s.match(/(\d+(?:\.\d+)?)[-~到至](\d+(?:\.\d+)?)(万|[kK])/);
-  if (m) return { min: toMonthlyK(parseFloat(m[1]), m[3]), max: toMonthlyK(parseFloat(m[2]), m[3]), unit: m[3], raw: text };
+  if (m) return { min: fixUnit(toMonthlyK(parseFloat(m[1]), m[3])), max: fixUnit(toMonthlyK(parseFloat(m[2]), m[3])), unit: m[3], raw: text };
   m = s.match(/(\d+(?:\.\d+)?)(万|[kK])/);
-  if (m) { var v = toMonthlyK(parseFloat(m[1]), m[2]); return { min: v, max: v, unit: m[2], raw: text }; }
+  if (m) { var v = fixUnit(toMonthlyK(parseFloat(m[1]), m[2])); return { min: v, max: v, unit: m[2], raw: text }; }
   return null;
 }
 
@@ -62,6 +82,25 @@ function parseRequiredYears(text) {
     if (n >= 1 && n <= 30 && n > max) max = n;
   });
   return max || 0;
+}
+
+var CITY_HINTS = ['上海', '北京', '深圳', '广州', '杭州', '苏州', '南京', '成都', '武汉', '西安', '重庆',
+  '天津', '宁波', '无锡', '常州', '嘉兴', '绍兴', '金华', '温州', '台州', '湖州', '南通', '扬州',
+  '合肥', '青岛', '长沙', '郑州', '厦门', '福州', '东莞', '佛山', '珠海', '济南', '大连', '沈阳'];
+
+/** 从原始标题里回收城市（平台的卡片文本常带【城市-区】），回收不到返回空 */
+function guessCity(rawTitle) {
+  var t = String(rawTitle || '');
+  var m = t.match(/【([^】-]+)/);
+  if (m) {
+    for (var i = 0; i < CITY_HINTS.length; i++) {
+      if (m[1].indexOf(CITY_HINTS[i]) >= 0) return CITY_HINTS[i];
+    }
+  }
+  for (var j = 0; j < CITY_HINTS.length; j++) {
+    if (t.indexOf(CITY_HINTS[j] + '-') >= 0 || t.indexOf(CITY_HINTS[j] + '】') >= 0) return CITY_HINTS[j];
+  }
+  return '';
 }
 
 function hitAny(text, words) {
@@ -258,6 +297,8 @@ function verdictOf(total) {
 }
 
 function scoreJob(profile, job) {
+  // 入口统一清洗标题（平台卡片会把城市/薪资/学历拼进标题）
+  job = Object.assign({}, job, { title: cleanTitle(job.title) });
   var gates = runGates(profile, job);
   var failed = gates.filter(function (g) { return g.status === 'FAIL'; });
   if (failed.length) {
@@ -328,4 +369,4 @@ function scoreJob(profile, job) {
   };
 }
 
-module.exports = { scoreJob: scoreJob, parseSalary: parseSalary, parseRequiredYears: parseRequiredYears, cityTier: cityTier, verdictOf: verdictOf, WEIGHTS: WEIGHTS };
+module.exports = { scoreJob: scoreJob, cleanTitle: cleanTitle, guessCity: guessCity, parseSalary: parseSalary, parseRequiredYears: parseRequiredYears, cityTier: cityTier, verdictOf: verdictOf, WEIGHTS: WEIGHTS };

@@ -72,6 +72,20 @@ ok('30-45K·14薪 → 30/45', rules.parseSalary('30-45K·14薪').min === 30 && r
 var w = rules.parseSalary('年薪150-200万');
 ok('年薪150-200万 → 125/166.7 月薪', w.min === 125 && Math.abs(w.max - 166.7) < 0.05, JSON.stringify(w));
 
+console.log('\n[6c] 标题清洗与城市回收');
+ok('清掉【城市】薪资 年限 学历',
+   rules.cleanTitle('客服总监【深圳-罗湖区】80-110k·15薪10年以上统招本科') === '客服总监',
+   rules.cleanTitle('客服总监【深圳-罗湖区】80-110k·15薪10年以上统招本科'));
+ok('清掉【城市-区】与年限',
+   rules.cleanTitle('新药研发总监【珠海-香洲区】30-40k·13薪5年') === '新药研发总监');
+ok('保留正常标题', rules.cleanTitle('用户增长总监') === '用户增长总监');
+ok('从标题回收城市（深圳）', rules.guessCity('客服总监【深圳-罗湖区】80-110k') === '深圳');
+ok('从标题回收城市（苏州）', rules.guessCity('中经堂苏州店客服总监【苏州】10-15k') === '苏州');
+ok('无城市线索时为空', rules.guessCity('AI商业化运营总监') === '');
+ok('元值薪资纠正 30000-40000k → 30-40k',
+   rules.parseSalary('30000-40000k').min === 30 && rules.parseSalary('30000-40000k').max === 40,
+   JSON.stringify(rules.parseSalary('30000-40000k')));
+
 console.log('\n[7] 年限解析');
 ok('"10年以上" → 10', rules.parseRequiredYears('10年以上客服经验') === 10);
 ok('"3-5年" → 5', rules.parseRequiredYears('3-5年经验') === 5);
