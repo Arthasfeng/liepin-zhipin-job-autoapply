@@ -44,6 +44,28 @@
 4. **标题优先判定岗位族**。否则描述里一句"与服务团队协同"就能把运营岗误判成客服族
    （已由测试锁定）。
 
+## JD 采集（P1.5）
+
+投递途中顺道采集真实岗位，作为标注集的原料。链路**先本地后上报**，断网不丢：
+
+```
+页面/DOM ─┬─> fit/jd-extract.js  (文本 → 结构化: must/nice/薪资/城市)
+          └─> fit/jd-store.js    (NDJSON 本地仓, 按 uid 去重)
+                    │
+                    ├─> jobboard-collector.recordJD()  → 走既有上报通道 (event_type=jd)
+                    └─> fit/ingest.js --export         → fit/rank.js 直接评分
+```
+
+| 命令 | 作用 |
+|---|---|
+| `node fit/ingest.js --text jd.txt --platform liepin` | 单条 JD 文本入库（扩展/人工粘贴） |
+| `node fit/ingest.js --file jobs.json` | 批量导入结构化岗位 |
+| `node fit/ingest.js --stats` | 看本地仓概况（总数/平台/城市） |
+| `node fit/ingest.js --export out.json` | 导出给评分器 |
+| `npm run fit:test` | 跑全部测试（规则 30 条 + 采集 19 条） |
+
+去重口径：`uid = platform|company|title|city`；内容变化（薪资/要求）算 revision，不新增记录。
+
 ## 下一步
 
 - **P1.5 标注校准**：人工给 30 个真实岗位标 A/B/C，跑 `rank.js` 看排序一致性。

@@ -11,7 +11,11 @@
     "boss": "node index.js --account boss-a",
     "menu": "node menu.js",
     "dist": "electron-builder",
-    "dist:mac": "electron-builder --mac"
+    "dist:mac": "electron-builder --mac",
+    "fit:rank": "node fit/rank.js",
+    "fit:test": "node fit/test-rules.js && node fit/test-jd.js",
+    "jd:stats": "node fit/ingest.js --stats",
+    "jd:export": "node fit/ingest.js --export"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -29,17 +33,17 @@
       "config/**/*",
       "node_modules/**/*"
     ],
-  "files": [
-    "tray/**/*",
-    "index.js",
-    "menu.js",
-    "engine/**/*",
-    "platforms/**/*",
-    "config/**/*",
-    "tools/alert-policy.js",
-    "tools/watchdog.js",
-    "package.json"
-  ],
+    "files": [
+      "tray/**/*",
+      "index.js",
+      "menu.js",
+      "engine/**/*",
+      "platforms/**/*",
+      "config/**/*",
+      "tools/alert-policy.js",
+      "tools/watchdog.js",
+      "package.json"
+    ],
     "mac": {
       "category": "public.app-category.productivity",
       "target": [

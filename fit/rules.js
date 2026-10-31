@@ -128,8 +128,14 @@ function skillScore(profile, job) {
     aliases.push({ name: s.name, weight: s.weight, words: [s.name].concat(s.aliases || []) });
   });
 
-  var matched = [], missed = [], hitWeight = 0, totalWeight = 0;
+  // 学历/年龄/语言这类要求由硬门禁负责，不该算进"技能覆盖"的分母
+  function isNonSkill(item) {
+    return /学历|本科|硕士|博士|大专|全日制|岁以下|周岁|英语|外语|母语/.test(String(item));
+  }
+
+  var matched = [], missed = [], skipped = [], hitWeight = 0, totalWeight = 0;
   must.forEach(function (item) {
+    if (isNonSkill(item)) { skipped.push(item); return; }
     var found = null;
     for (var i = 0; i < aliases.length; i++) {
       if (hitAny(item, aliases[i].words)) { found = aliases[i]; break; }
@@ -150,9 +156,10 @@ function skillScore(profile, job) {
   var ratio = totalWeight ? hitWeight / totalWeight : (titleHit ? 0.6 : 0.2);
   var score = Math.round(ratio * 100);
   if (titleHit) score = Math.min(100, score + 8);
-  if (!must.length) score = titleHit ? 65 : 25;   // 无硬性清单，只看标题
+  var counted = must.length - skipped.length;
+  if (!counted) score = titleHit ? 65 : 25;   // 没有可评的技能项，只看标题
 
-  return { score: score, matched: matched, missed: missed, titleHit: titleHit };
+  return { score: score, matched: matched, missed: missed, skipped: skipped, titleHit: titleHit };
 }
 
 function experienceScore(profile, job) {
@@ -280,7 +287,8 @@ function scoreJob(profile, job) {
   );
 
   var strengths = [];
-  if (sk.matched.length) strengths.push('技能命中 ' + sk.matched.length + '/' + (job.must || []).length + '：' + sk.matched.map(function (m) { return m.skill; }).filter(function (v, i, a) { return a.indexOf(v) === i; }).join('、'));
+  var mustCounted = (job.must || []).length - (sk.skipped || []).length;
+  if (sk.matched.length) strengths.push('技能命中 ' + sk.matched.length + '/' + mustCounted + '：' + sk.matched.map(function (m) { return m.skill; }).filter(function (v, i, a) { return a.indexOf(v) === i; }).join('、'));
   if (rf.family) strengths.push('岗位族匹配：' + rf.family);
   if (ca.titleHit) strengths.push('目标职级命中：' + ca.titleHit);
   if (lo.tier >= 85) strengths.push('城市偏好命中：' + lo.label);

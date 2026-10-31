@@ -132,6 +132,62 @@ function recordReplied(acct, info) {
   });
 }
 
+/**
+ * 记录岗位 JD 全文（2026-10-31 新增，v2）
+ *
+ * 目的：投递途中顺道把真实岗位信息落到服务端，供后续评分校准使用。
+ * 与 recordScanned 的区别：那条只记标题/公司/薪资（卡片摘要），
+ * 这条带完整任职要求列表与 JD 正文，是"标注集"的原料。
+ *
+ * 设计：旁路。解析失败不抛错、不阻断投递，只在本地仓留痕。
+ */
+function recordJD(acct, keyword, jd) {
+  try {
+    var store = require('./fit/jd-store');
+    var rec = {
+      platform: acct ? acct.platform : (jd.platform || ''),
+      account: acct ? (acct.id || acct.name || '') : '',
+      keyword: keyword || '',
+      title: jd.title || '',
+      company: jd.company || '',
+      company_stage: jd.company_stage || '',
+      industry: jd.industry || '',
+      city: jd.city || '',
+      district: jd.district || '',
+      salary: jd.salary || '',
+      salary_min_k: jd.salary_min_k,
+      salary_max_k: jd.salary_max_k,
+      must: jd.must || [],
+      nice: jd.nice || [],
+      description: jd.description || '',
+      tags: jd.tags || [],
+      url: jd.url || '',
+      source: jd.source || 'app',
+      applied: !!jd.applied,
+      applied_at: jd.applied_at || null,
+    };
+    var r = store.add(rec);
+    // 同步走既有上报通道（字段随 Object.assign 透传，服务端按 event_type 分流）
+    record({
+      account: rec.account,
+      platform: rec.platform,
+      keyword: rec.keyword,
+      event_type: 'jd',
+      job_title: rec.title,
+      company: rec.company,
+      city: rec.city,
+      salary: rec.salary,
+      status: r.added ? 'new' : (r.updated ? 'updated' : 'duplicate'),
+      uid: r.id,
+      jd: rec,
+    });
+    return r;
+  } catch (e) {
+    return { added: false, updated: false, id: '', reason: 'recordJD error: ' + e.message };
+  }
+}
+
+
 // 2026-10-05: 上报失败后 60 秒重试一次 —— 链路有间歇抖动, 单次失败不代表真的不通;
 // 只重试一次, 之后交给 10 分钟定期 flush, 避免链路上长时间不通时反复打。
 let _retryTimer = null;
@@ -247,4 +303,4 @@ function flushSync() {
   }
 }
 
-module.exports = { init, record, recordScanned, recordApplyResult, recordReplied, flush };
+module.exports = { init, record, recordScanned, recordApplyResult, recordReplied, recordJD, flush };
