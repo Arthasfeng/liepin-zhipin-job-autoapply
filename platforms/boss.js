@@ -172,6 +172,8 @@ class BossFlow {
   /** 单个卡片投递流程 */
   async applyOne(cardIndex, greeting) {
     try {
+      // 每次进入立即清空：否则任何早退分支都会把上一张卡片的 JD 记到这张头上
+      this.lastJD = null;
       // 0: 获取职位链接做去重
       var jobKey = await this.engine.evaluate(
         '(function(i){var cards=document.querySelectorAll("div.job-card-wrap");'+
@@ -195,7 +197,6 @@ class BossFlow {
       await this.sleep(800);
 
       // 0c: 采集 JD 全文（旁路 — 抓不到就跳过，绝不影响投递）
-      this.lastJD = null;
       try { this.lastJD = await this.getDetailJD(cardInfo); } catch (e) { this.lastJD = null; }
 
       // 2: 检查"立即沟通"按钮状态

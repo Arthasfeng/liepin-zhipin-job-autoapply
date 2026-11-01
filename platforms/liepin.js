@@ -665,6 +665,8 @@ class LiepinFlow {
 
   async applyOne(cardIndex, greeting) {
     try {
+      // 每次进入立即清空：否则任何早退分支都会把上一张卡片的 JD 记到这张头上
+      this.lastJD = null;
       // 0: 获取职位 ID 做本地去重
       var jobId = await this.engine.evaluate(
         '(function(i){var L=document.querySelectorAll(\'a[data-nick="job-detail-job-info"]\');'+
@@ -680,7 +682,6 @@ class LiepinFlow {
       try { cardInfo = await this.getCardInfo(cardIndex); } catch (e) { cardInfo = null; }
 
       // 0c: 采集 JD 全文（旁路 — 抓不到就跳过，绝不影响投递）
-      this.lastJD = null;
       try { this.lastJD = await this.getDetailJD(cardIndex, cardInfo); } catch (e) { this.lastJD = null; }
 
       // 0b: 检测卡片是否为"继续聊"（已沟通过）
