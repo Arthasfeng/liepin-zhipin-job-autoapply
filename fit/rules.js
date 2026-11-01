@@ -310,6 +310,9 @@ function scoreJob(profile, job) {
     };
   }
 
+  // 薪资门禁结果提前取出：后面降档与缺口说明都要用（之前放在后面导致 var 提升取到 undefined）
+  var salGate = gates.filter(function (g) { return g.id === 'salary'; })[0];
+
   var sk = skillScore(profile, job);
   var ex = experienceScore(profile, job);
   var rf = roleFamilyScore(profile, job);
@@ -344,15 +347,25 @@ function scoreJob(profile, job) {
 
   var flagged = gates.filter(function (g) { return g.status === 'FLAG'; }).map(function (g) { return g.note; });
 
-  // 薪资低于期望 → 降档（保留可见性，不做硬淘汰）
-  var salGate = gates.filter(function (g) { return g.id === 'salary'; })[0];
+  // 薪资低于期望 → 阶梯扣分（不做一刀切封顶）
+  // 一刀切会让"90k 的好岗位"和"20k 的垃圾"同分，排序信息全丢；
+  // 阶梯扣分既保住排序，又能让严重低于期望的岗位自然沉底。
   if (salGate && salGate.status === 'LOW') {
-    total = Math.min(total, 55);
+    var minK2 = (profile.preferences.salary && profile.preferences.salary.min_monthly_k) || 0;
+    var salObj = parseSalary(job.salary);
+    if (minK2 > 0 && salObj) {
+      var midK = (salObj.min + salObj.max) / 2;
+      var ratio = Math.min(1, midK / minK2);
+      var penalty = Math.min(45, Math.round((1 - ratio) * 60));
+      total = Math.max(0, total - penalty);
+    }
   }
 
   // 异地封顶：城市偏好分低于 60 时，即使总分够也不给"强烈推荐"（异地成本是真实约束）
   var verdict = verdictOf(total);
   if (dims.location < 60 && verdict === '强烈推荐') verdict = '可以投递';
+  // 薪资低于期望时不给"强烈推荐"（再好也是将就）
+  if (salGate && salGate.status === 'LOW' && verdict === '强烈推荐') verdict = '可以投递';
 
   return {
     job: job.title, company: job.company || '',

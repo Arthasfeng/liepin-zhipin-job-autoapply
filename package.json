@@ -13,9 +13,10 @@
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
     "fit:rank": "node fit/rank.js",
-    "fit:test": "node fit/test-rules.js && node fit/test-jd.js",
+    "fit:test": "node fit/test-rules.js && node fit/test-jd.js && node fit/test-shadow.js",
     "jd:stats": "node fit/ingest.js --stats",
-    "jd:export": "node fit/ingest.js --export"
+    "jd:export": "node fit/ingest.js --export",
+    "fit:shadow": "node fit/shadow-report.js"
   },
   "engines": {
     "node": ">=18.0.0"

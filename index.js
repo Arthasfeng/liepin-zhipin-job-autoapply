@@ -641,6 +641,18 @@ class Runner {
         process.stdout.write('['+(i+1)+'/'+totalCards+'] ');
         trace('card #'+(i+1)+'/'+totalCards+' 开始 (状态='+statuses[i]+')');
         var r = await this.flow.applyOne(i, greeting);
+
+        // 影子评分（旁路：只记录分数与结论，不改变任何投递行为）2026-11-01
+        try {
+          require('./fit/shadow').observe({
+            platform: (this.acct && this.acct.platform) || '',
+            account: (this.acct && (this.acct.name || this.acct.id)) || '',
+            keyword: this._kw || (typeof k !== 'undefined' ? k : ''),
+            status: r && r.status, reason: r && r.reason,
+            info: (r && r.info) || null,
+            jd: (this.flow && this.flow.lastJD) || null,
+          });
+        } catch (e) { /* 影子模式永不阻断投递 */ }
         trace('card #'+(i+1)+' 结果='+((r&&r.status)||'?')+' 原因='+((r&&r.reason)||'')+' 职位='+(((r&&r.info)&&r.info.title)||''));
 
         // 看板采集: 上报每张卡片的处理结果 (2026-09-22 新增 status/reason, 让"跳过原因"可见)
@@ -913,6 +925,18 @@ class Runner {
       for (var i = cursor; i < n && this.running; i++) {
         bumpProgress('首页处理卡片 ' + (i+1) + '/' + n);
         var r = await this.flow.applyOne(i, greeting);
+
+        // 影子评分（旁路：只记录分数与结论，不改变任何投递行为）2026-11-01
+        try {
+          require('./fit/shadow').observe({
+            platform: (this.acct && this.acct.platform) || '',
+            account: (this.acct && (this.acct.name || this.acct.id)) || '',
+            keyword: this._kw || (typeof k !== 'undefined' ? k : ''),
+            status: r && r.status, reason: r && r.reason,
+            info: (r && r.info) || null,
+            jd: (this.flow && this.flow.lastJD) || null,
+          });
+        } catch (e) { /* 影子模式永不阻断投递 */ }
         if (r) {
           this.record({
             account: this.acct.name || '', platform: 'liepin', keyword: '首页推荐',
@@ -1020,6 +1044,18 @@ class Runner {
 
         // 投递
         var r = await this.flow.applyOne(i, greeting);
+
+        // 影子评分（旁路：只记录分数与结论，不改变任何投递行为）2026-11-01
+        try {
+          require('./fit/shadow').observe({
+            platform: (this.acct && this.acct.platform) || '',
+            account: (this.acct && (this.acct.name || this.acct.id)) || '',
+            keyword: this._kw || (typeof k !== 'undefined' ? k : ''),
+            status: r && r.status, reason: r && r.reason,
+            info: (r && r.info) || null,
+            jd: (this.flow && this.flow.lastJD) || null,
+          });
+        } catch (e) { /* 影子模式永不阻断投递 */ }
 
         // 看板采集: 猎聘每张卡片的处理结果 (2026-09-22 新增 status/reason)
         if (r) {

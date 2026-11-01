@@ -640,6 +640,29 @@ class LiepinFlow {
   }
 
   /** 单个卡片投递流程（带去重） */
+  /**
+   * 采集 JD 全文：猎聘卡片本身带部分要求标签，详情面板文本更全。
+   * 先试面板选择器，再退回卡片容器文本（至少要拿到标题/公司/薪资/标签）。
+   */
+  async getDetailJD(cardIndex, cardInfo) {
+    try {
+      var raw = await this.engine.evaluate(
+        '(function(i){' +
+        'var paneSels=[".job-detail-box","[class*=\'job-detail\']",".job-intro-container",".detail-content"];' +
+        'for(var k=0;k<paneSels.length;k++){var p=document.querySelector(paneSels[k]);' +
+        'if(p){var t=(p.innerText||"").trim();if(t.length>120)return t}}' +
+        'var L=document.querySelectorAll(\'a[data-nick="job-detail-job-info"]\');' +
+        'if(i>=L.length)return "";var el=L[i],node=el;' +
+        'for(var d=0;d<6;d++){if(!node.parentElement)break;node=node.parentElement;' +
+        'if((node.innerText||"").length>120)break}' +
+        'return (node.innerText||"").trim()})(' + cardIndex + ')'
+      );
+      if (!raw || raw.length < 40) return null;
+      var opts = cardInfo ? { title: cardInfo.title, company: cardInfo.company, city: cardInfo.area, salary: cardInfo.salary } : {};
+      return require('../fit/jd-extract').parseJD(raw, opts);
+    } catch (e) { return null; }
+  }
+
   async applyOne(cardIndex, greeting) {
     try {
       // 0: 获取职位 ID 做本地去重
@@ -655,6 +678,10 @@ class LiepinFlow {
       // 0b: 采集卡片结构化信息 (看板数据源; 失败不阻塞投递)
       var cardInfo = null;
       try { cardInfo = await this.getCardInfo(cardIndex); } catch (e) { cardInfo = null; }
+
+      // 0c: 采集 JD 全文（旁路 — 抓不到就跳过，绝不影响投递）
+      this.lastJD = null;
+      try { this.lastJD = await this.getDetailJD(cardIndex, cardInfo); } catch (e) { this.lastJD = null; }
 
       // 0b: 检测卡片是否为"继续聊"（已沟通过）
       var chatted = await this.checkChatted(cardIndex);

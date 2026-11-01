@@ -194,6 +194,10 @@ class BossFlow {
       if (!cardOk) return { status:'fail', reason:'卡片不可点击' };
       await this.sleep(800);
 
+      // 0c: 采集 JD 全文（旁路 — 抓不到就跳过，绝不影响投递）
+      this.lastJD = null;
+      try { this.lastJD = await this.getDetailJD(cardInfo); } catch (e) { this.lastJD = null; }
+
       // 2: 检查"立即沟通"按钮状态
       var btnStatus = await this.getChatBtnStatus();
       if (btnStatus === 'no-btn') return { status:'fail', reason:'无沟通按钮' };
@@ -223,6 +227,26 @@ class BossFlow {
     } catch (e) {
       return { status:'fail', reason:e.message };
     }
+  }
+
+  /**
+   * 采集详情面板的 JD 全文（点击卡片后面板才渲染）
+   * 返回 fit/jd-extract 解析后的结构化对象；抓不到返回 null。
+   * 选择器按可能性排序，实测哪个有效后可以只保留一个。
+   */
+  async getDetailJD(cardInfo) {
+    try {
+      var raw = await this.engine.evaluate(
+        '(function(){var sels=[".job-detail-container",".job-detail",' +
+        '"[class*=\'job-detail\']",".detail-content",".job-detail-box",".job-sec"];' +
+        'for(var i=0;i<sels.length;i++){var el=document.querySelector(sels[i]);' +
+        'if(!el)continue;var t=(el.innerText||"").trim();if(t.length>100)return t}' +
+        'return ""})()'
+      );
+      if (!raw || raw.length < 40) return null;
+      var opts = cardInfo ? { title: cardInfo.title, company: cardInfo.company, city: cardInfo.area, salary: cardInfo.salary } : {};
+      return require('../fit/jd-extract').parseJD(raw, opts);
+    } catch (e) { return null; }
   }
 
   /** 采集卡片结构化信息 (职位名/公司/薪资) — 供看板数据上报 */
