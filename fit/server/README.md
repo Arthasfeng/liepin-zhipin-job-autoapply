@@ -63,7 +63,7 @@ applied INTEGER, applied_at, server_ts
 | `database is locked` | 导入器独占锁时查询 | import.py 开 WAL + busy_timeout=10000；查询加 `-cmd '.timeout 8000'` |
 | `server.log: Permission denied` | 原日志文件 root 所有 | 改写到 `data/server.log`（DS918 可写） |
 | 服务挂了没人拉起 | **crond 未运行**（`ps \| grep [c]rond` 为 0），keepalive.sh 虽在 `/etc/crontab` 但不会执行 | 需 `sudo synoservice --restart crond`，或改用其他守护 |
-| scp 失败 | 群晖禁用 | 用 `~/hermes-zhou/nas_push.sh`（base64 管道） |
+| scp 失败 | 群晖禁用 | 用 `~/stacks/nas-exec/bin/nas_exec.sh -p <本地> <远端>`（base64 管道） |
 
 ## 客户端对接
 
