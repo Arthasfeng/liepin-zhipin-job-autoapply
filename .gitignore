@@ -4,3 +4,4 @@ node_modules/
 
 # v2 评分器输出
 fit/out/
+dist/
